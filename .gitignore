@@ -1,3 +1,11 @@
 .worktrees/
 .superpowers/
+.venv/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+.coverage
+htmlcov/
+*.log
+.env
 

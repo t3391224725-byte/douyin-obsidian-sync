@@ -1,0 +1,13 @@
+{
+  "vault_root": "D:\\广西民族大学考研",
+  "runtime_root": "C:\\Users\\33912\\AppData\\Local\\DouyinObsidianSync",
+  "collection_url": "https://www.douyin.com/user/self?showTab=collection",
+  "ollama_url": "http://127.0.0.1:11434",
+  "ollama_model": "qwen3:4b-instruct",
+  "initial_limit": 100,
+  "process_limit": 20,
+  "max_attempts": 3,
+  "log_retention_days": 30,
+  "frame_interval_seconds": 5,
+  "max_frames": 120
+}
