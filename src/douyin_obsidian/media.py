@@ -309,7 +309,7 @@ def download_media(
         finally:
             completed.set()
             publication_decision.wait(max(0.0, deadline - time.monotonic()))
-            if cancel_event.is_set() or not publish_allowed.is_set():
+            if not publish_allowed.is_set():
                 partial.unlink(missing_ok=True)
             worker_finished.set()
 

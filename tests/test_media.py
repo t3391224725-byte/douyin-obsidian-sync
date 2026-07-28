@@ -512,6 +512,59 @@ def test_replace_failure_cleans_partial_after_worker_relinquishes_cleanup(
     assert not Path(f"{target}.partial").exists()
 
 
+def test_worker_never_unlinks_partial_after_publication_ownership_transfer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    import douyin_obsidian.media as media
+
+    worker_unlink = threading.Event()
+
+    class HeadResponse:
+        status = 200
+        ok = True
+        headers: dict[str, str] = {}
+
+    class Response:
+        status_code = 200
+        is_success = True
+        headers: dict[str, str] = {}
+
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args: object) -> None: return None
+        async def aiter_bytes(self): yield b"handoff"
+
+    class Client:
+        def __init__(self, **kwargs: object) -> None: pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args: object) -> None: return None
+        def stream(self, *args: object, **kwargs: object) -> Response: return Response()
+
+    class Context:
+        def head(self, *args: object, **kwargs: object) -> HeadResponse: return HeadResponse()
+        def storage_state(self) -> dict[str, list[object]]: return {"cookies": []}
+
+    target = tmp_path / "video.mp4"
+    partial = Path(f"{target}.partial")
+    original_unlink = Path.unlink
+
+    def tracked_unlink(path: Path, missing_ok: bool = False) -> None:
+        if path == partial and threading.current_thread().name == "douyin-media-download":
+            worker_unlink.set()
+        original_unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(media.httpx, "AsyncClient", Client)
+    monkeypatch.setattr(Path, "unlink", tracked_unlink)
+    monkeypatch.setattr(media.os, "replace", lambda *args: (_ for _ in ()).throw(OSError("replace failed")))
+
+    with pytest.raises(OSError, match="replace failed"):
+        download_media(Context(), "https://cdn.example/video.mp4", target)
+
+    assert not worker_unlink.wait(0.3)
+    assert not target.exists()
+    assert not partial.exists()
+
+
 def test_download_rejects_oversize_before_writing(tmp_path: Path) -> None:
     class Response:
         is_success = True
