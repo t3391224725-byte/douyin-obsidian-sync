@@ -222,6 +222,7 @@ async def _download_media_async(
     target: Path,
     deadline: float,
     max_bytes: int,
+    cancel_event: threading.Event,
 ) -> Path:
     current_url = source.url
     try:
@@ -249,6 +250,8 @@ async def _download_media_async(
                         bytes_written = 0
                         with target.with_name(f"{target.name}.partial").open("xb") as handle:
                             async for chunk in response.aiter_bytes():
+                                if cancel_event.is_set():
+                                    raise MediaUnavailable("media download cancelled")
                                 _check_deadline(deadline)
                                 bytes_written += len(chunk)
                                 if bytes_written > max_bytes:
@@ -256,6 +259,8 @@ async def _download_media_async(
                                 handle.write(chunk)
                             handle.flush()
                             os.fsync(handle.fileno())
+                            if cancel_event.is_set():
+                                raise MediaUnavailable("media download cancelled")
                     break
                 else:
                     raise MediaUnavailable("media request exceeded redirect limit")
@@ -288,31 +293,54 @@ def download_media(
     worker_source = MediaSource(final_url, source.headers)
     result: dict[str, Path | BaseException] = {}
     completed = threading.Event()
+    worker_finished = threading.Event()
+    cancel_event = threading.Event()
+    publication_decision = threading.Event()
+    publish_allowed = threading.Event()
 
     def run_worker() -> None:
         try:
             result["path"] = asyncio.run(
-                _download_media_async(worker_source, cookie_snapshot, target, deadline, max_bytes)
+                _download_media_async(worker_source, cookie_snapshot, target, deadline, max_bytes, cancel_event)
             )
         except BaseException as error:
             result["error"] = error
         finally:
-            if "path" not in result:
-                partial.unlink(missing_ok=True)
             completed.set()
+            publication_decision.wait(0.2)
+            if cancel_event.is_set() or not publish_allowed.is_set():
+                partial.unlink(missing_ok=True)
+            worker_finished.set()
 
     worker = threading.Thread(target=run_worker, name="douyin-media-download", daemon=True)
     worker.start()
     try:
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not completed.wait(remaining):
+            cancel_event.set()
+            publication_decision.set()
+            worker_finished.wait(0.1)
+            if worker_finished.is_set():
+                partial.unlink(missing_ok=True)
             raise MediaUnavailable("media download deadline exceeded")
         worker.join(timeout=0)
         if error := result.get("error"):
+            cancel_event.set()
+            publication_decision.set()
+            worker_finished.wait(0.1)
             raise error
+        if time.monotonic() >= deadline or cancel_event.is_set():
+            cancel_event.set()
+            publication_decision.set()
+            partial.unlink(missing_ok=True)
+            raise MediaUnavailable("media download deadline exceeded")
+        publish_allowed.set()
+        publication_decision.set()
         os.replace(partial, target)
     except Exception:
-        if completed.is_set():
+        cancel_event.set()
+        publication_decision.set()
+        if worker_finished.is_set():
             partial.unlink(missing_ok=True)
         raise
     return target

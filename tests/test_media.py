@@ -387,6 +387,62 @@ def test_download_runs_while_sync_playwright_is_active(tmp_path: Path, monkeypat
         playwright.stop()
 
 
+def test_timeout_cancels_late_worker_without_publishing_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    import time as wall_time
+    import douyin_obsidian.media as media
+
+    entered_fsync = threading.Event()
+    release_fsync = threading.Event()
+
+    class HeadResponse:
+        status = 200
+        ok = True
+        headers: dict[str, str] = {}
+
+    class Response:
+        status_code = 200
+        is_success = True
+        headers: dict[str, str] = {}
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args: object) -> None: return None
+        async def aiter_bytes(self): yield b"late"
+
+    class Client:
+        def __init__(self, **kwargs: object) -> None: pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args: object) -> None: return None
+        def stream(self, *args: object, **kwargs: object) -> Response: return Response()
+
+    class Context:
+        def head(self, *args: object, **kwargs: object) -> HeadResponse: return HeadResponse()
+        def storage_state(self) -> dict[str, list[object]]: return {"cookies": []}
+
+    original_fsync = media.os.fsync
+    def blocking_fsync(fd: int) -> None:
+        entered_fsync.set()
+        release_fsync.wait(1)
+        original_fsync(fd)
+
+    monkeypatch.setattr(media.httpx, "AsyncClient", Client)
+    monkeypatch.setattr(media.os, "fsync", blocking_fsync)
+    target = tmp_path / "video.mp4"
+    start = wall_time.monotonic()
+    with pytest.raises(MediaUnavailable, match="deadline"):
+        download_media(Context(), "https://cdn.example/video.mp4", target, total_timeout_seconds=0.03)
+    assert wall_time.monotonic() - start < 0.3
+    assert entered_fsync.wait(0.2)
+    release_fsync.set()
+    for _ in range(30):
+        if not target.exists() and not Path(f"{target}.partial").exists():
+            break
+        wall_time.sleep(0.02)
+    assert not target.exists()
+    assert not Path(f"{target}.partial").exists()
+
+
 def test_download_rejects_oversize_before_writing(tmp_path: Path) -> None:
     class Response:
         is_success = True
