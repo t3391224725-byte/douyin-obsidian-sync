@@ -297,6 +297,7 @@ def download_media(
     cancel_event = threading.Event()
     publication_decision = threading.Event()
     publish_allowed = threading.Event()
+    publication_started = False
 
     def run_worker() -> None:
         try:
@@ -307,7 +308,7 @@ def download_media(
             result["error"] = error
         finally:
             completed.set()
-            publication_decision.wait(0.2)
+            publication_decision.wait(max(0.0, deadline - time.monotonic()))
             if cancel_event.is_set() or not publish_allowed.is_set():
                 partial.unlink(missing_ok=True)
             worker_finished.set()
@@ -335,14 +336,16 @@ def download_media(
             partial.unlink(missing_ok=True)
             raise MediaUnavailable("media download deadline exceeded")
         publish_allowed.set()
-        publication_decision.set()
+        publication_started = True
         os.replace(partial, target)
     except Exception:
         cancel_event.set()
         publication_decision.set()
-        if worker_finished.is_set():
+        if publication_started or worker_finished.is_set():
             partial.unlink(missing_ok=True)
         raise
+    finally:
+        publication_decision.set()
     return target
 
 

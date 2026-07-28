@@ -443,6 +443,75 @@ def test_timeout_cancels_late_worker_without_publishing_target(
     assert not Path(f"{target}.partial").exists()
 
 
+def test_main_can_delay_publication_past_worker_cleanup_window(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import time as wall_time
+    import douyin_obsidian.media as media
+
+    class HeadResponse:
+        status = 200
+        ok = True
+        headers: dict[str, str] = {}
+    class Response:
+        status_code = 200
+        is_success = True
+        headers: dict[str, str] = {}
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args: object) -> None: return None
+        async def aiter_bytes(self): yield b"published"
+    class Client:
+        def __init__(self, **kwargs: object) -> None: pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args: object) -> None: return None
+        def stream(self, *args: object, **kwargs: object) -> Response: return Response()
+    class Context:
+        def head(self, *args: object, **kwargs: object) -> HeadResponse: return HeadResponse()
+        def storage_state(self) -> dict[str, list[object]]: return {"cookies": []}
+
+    original_replace = media.os.replace
+    def delayed_replace(source: str | Path, destination: str | Path) -> None:
+        wall_time.sleep(0.25)
+        original_replace(source, destination)
+
+    monkeypatch.setattr(media.httpx, "AsyncClient", Client)
+    monkeypatch.setattr(media.os, "replace", delayed_replace)
+    target = download_media(Context(), "https://cdn.example/video.mp4", tmp_path / "video.mp4", total_timeout_seconds=1)
+    assert target.read_bytes() == b"published"
+
+
+def test_replace_failure_cleans_partial_after_worker_relinquishes_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import douyin_obsidian.media as media
+
+    class HeadResponse:
+        status = 200
+        ok = True
+        headers: dict[str, str] = {}
+    class Response:
+        status_code = 200
+        is_success = True
+        headers: dict[str, str] = {}
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args: object) -> None: return None
+        async def aiter_bytes(self): yield b"never-publish"
+    class Client:
+        def __init__(self, **kwargs: object) -> None: pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args: object) -> None: return None
+        def stream(self, *args: object, **kwargs: object) -> Response: return Response()
+    class Context:
+        def head(self, *args: object, **kwargs: object) -> HeadResponse: return HeadResponse()
+        def storage_state(self) -> dict[str, list[object]]: return {"cookies": []}
+
+    monkeypatch.setattr(media.httpx, "AsyncClient", Client)
+    monkeypatch.setattr(media.os, "replace", lambda *args: (_ for _ in ()).throw(OSError("replace failed")))
+    target = tmp_path / "video.mp4"
+    with pytest.raises(OSError, match="replace failed"):
+        download_media(Context(), "https://cdn.example/video.mp4", target)
+    assert not target.exists()
+    assert not Path(f"{target}.partial").exists()
+
+
 def test_download_rejects_oversize_before_writing(tmp_path: Path) -> None:
     class Response:
         is_success = True
