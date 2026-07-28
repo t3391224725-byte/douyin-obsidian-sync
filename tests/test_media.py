@@ -36,6 +36,148 @@ def test_ffmpeg_commands_are_bounded_and_noninteractive(tmp_path: Path) -> None:
     assert "120" in frames
 
 
+def test_preflight_rejects_https_to_http_redirect_without_playwright_get(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import douyin_obsidian.media as media
+
+    calls: list[tuple[str, str]] = []
+
+    class HeadResponse:
+        status = 302
+        ok = False
+        headers = {"location": "http://cdn.example/video.mp4"}
+
+    class Context:
+        def head(self, url: str, **kwargs: object) -> HeadResponse:
+            calls.append(("HEAD", url))
+            assert kwargs["max_redirects"] == 0
+            return HeadResponse()
+
+        def get(self, *args: object, **kwargs: object) -> None:
+            raise AssertionError("Playwright GET must never be used")
+
+        def storage_state(self) -> dict[str, list[object]]:
+            return {"cookies": []}
+
+    monkeypatch.setattr(media.httpx, "Client", lambda **kwargs: (_ for _ in ()).throw(AssertionError("no stream")))
+    with pytest.raises(MediaUnavailable):
+        download_media(Context(), "https://origin.example/video.mp4", tmp_path / "video.mp4")
+    assert calls == [("HEAD", "https://origin.example/video.mp4")]
+
+
+def test_stream_rejects_https_to_http_redirect_and_scopes_cookies_to_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import douyin_obsidian.media as media
+
+    received: dict[str, object] = {}
+
+    class HeadResponse:
+        status = 200
+        ok = True
+        headers: dict[str, str] = {}
+
+    class StreamResponse:
+        status_code = 302
+        is_success = False
+        headers = {"location": "http://cdn.example/video.mp4"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    class Client:
+        def __init__(self, **kwargs: object) -> None:
+            received.update(kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def stream(self, method: str, url: str) -> StreamResponse:
+            assert method == "GET"
+            assert url == "https://cdn.example/video.mp4"
+            return StreamResponse()
+
+    class Context:
+        def head(self, url: str, **kwargs: object) -> HeadResponse:
+            assert url == "https://cdn.example/video.mp4"
+            return HeadResponse()
+
+        def storage_state(self) -> dict[str, list[dict[str, object]]]:
+            return {
+                "cookies": [
+                    {"name": "target", "value": "yes", "domain": "cdn.example", "path": "/", "secure": True},
+                    {"name": "other", "value": "no", "domain": "other.example", "path": "/", "secure": True},
+                ]
+            }
+
+    monkeypatch.setattr(media.httpx, "Client", Client)
+    with pytest.raises(MediaUnavailable):
+        download_media(Context(), "https://cdn.example/video.mp4", tmp_path / "video.mp4")
+    assert received["follow_redirects"] is False
+    assert received["cookies"].get("target") == "yes"
+    assert received["cookies"].get("other") is None
+
+
+def test_download_total_deadline_stops_endless_small_chunks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import douyin_obsidian.media as media
+
+    moments = iter([0.0, 0.0, 0.1, 1.1])
+    monkeypatch.setattr(media.time, "monotonic", lambda: next(moments))
+
+    class HeadResponse:
+        status = 200
+        ok = True
+        headers: dict[str, str] = {}
+
+    class StreamResponse:
+        status_code = 200
+        is_success = True
+        headers: dict[str, str] = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def iter_bytes(self):
+            yield b"a"
+            yield b"b"
+
+    class Client:
+        def __init__(self, **kwargs: object) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def stream(self, *args: object) -> StreamResponse:
+            return StreamResponse()
+
+    class Context:
+        def head(self, *args: object, **kwargs: object) -> HeadResponse:
+            return HeadResponse()
+
+        def storage_state(self) -> dict[str, list[object]]:
+            return {"cookies": []}
+
+    monkeypatch.setattr(media.httpx, "Client", Client)
+    with pytest.raises(MediaUnavailable, match="deadline"):
+        download_media(Context(), "https://cdn.example/video.mp4", tmp_path / "video.mp4", total_timeout_seconds=1)
+
+
 def test_download_rejects_oversize_before_writing(tmp_path: Path) -> None:
     class Response:
         is_success = True
@@ -61,6 +203,9 @@ def test_download_rejects_oversize_before_writing(tmp_path: Path) -> None:
             return Response()
 
     class Request:
+        def head(self, url: str, **kwargs: object):
+            return type("HeadResponse", (), {"status": 200, "ok": True, "headers": {}})()
+
         def storage_state(self) -> dict[str, list[object]]:
             return {"cookies": []}
 
@@ -118,6 +263,9 @@ def test_download_streams_with_session_cookies_and_stops_at_actual_limit(
             return Response()
 
     class Request:
+        def head(self, url: str, **kwargs: object):
+            return type("HeadResponse", (), {"status": 200, "ok": True, "headers": {}})()
+
         def storage_state(self) -> dict[str, list[dict[str, str]]]:
             return {"cookies": [{"name": "session", "value": "secret", "domain": "cdn", "path": "/"}]}
 
@@ -148,6 +296,9 @@ def test_download_cleans_partial_for_status_timeout_and_write_errors(
     import douyin_obsidian.media as media
 
     class Request:
+        def head(self, url: str, **kwargs: object):
+            return type("HeadResponse", (), {"status": 200, "ok": True, "headers": {}})()
+
         def storage_state(self) -> dict[str, list[object]]:
             return {"cookies": []}
 

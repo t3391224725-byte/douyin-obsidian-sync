@@ -8,7 +8,7 @@ import time
 from uuid import uuid4
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import imageio_ffmpeg
 import httpx
@@ -19,6 +19,8 @@ from douyin_obsidian.models import DiscoveredVideo
 MAX_MEDIA_BYTES = 524_288_000
 MEDIA_RESPONSE_WAIT_MS = 20_000
 FFMPEG_TIMEOUT_SECONDS = 300
+MAX_REDIRECT_HOPS = 3
+DOWNLOAD_TOTAL_TIMEOUT_SECONDS = 120.0
 
 
 class UnsupportedContent(RuntimeError):
@@ -115,44 +117,130 @@ def _content_length(headers: Any) -> int | None:
     return None
 
 
+def _header(headers: Any, name: str) -> str | None:
+    for key, value in getattr(headers, "items", lambda: [])():
+        if str(key).lower() == name.lower():
+            return str(value)
+    return None
+
+
+def _require_https(url: str) -> str:
+    if urlparse(url).scheme.lower() != "https":
+        raise MediaUnavailable("media URL must use HTTPS")
+    return url
+
+
+def _redirect_target(current_url: str, headers: Any) -> str:
+    location = _header(headers, "location")
+    if not location:
+        raise MediaUnavailable("redirect response did not include a location")
+    return _require_https(urljoin(current_url, location))
+
+
+def _check_deadline(deadline: float) -> None:
+    if time.monotonic() >= deadline:
+        raise MediaUnavailable("media download deadline exceeded")
+
+
+def _response_status(response: Any) -> int:
+    status = getattr(response, "status", getattr(response, "status_code", 0))
+    return int(status) if status is not None else 0
+
+
+def _preflight_url(request_context: Any, url: str, deadline: float) -> str:
+    current_url = _require_https(url)
+    for _ in range(MAX_REDIRECT_HOPS + 1):
+        _check_deadline(deadline)
+        try:
+            response = request_context.head(
+                current_url,
+                timeout=MEDIA_RESPONSE_WAIT_MS,
+                max_redirects=0,
+            )
+        except Exception as error:
+            raise MediaUnavailable("media HEAD preflight failed") from error
+        status = _response_status(response)
+        if 300 <= status < 400:
+            current_url = _redirect_target(current_url, response.headers)
+            continue
+        if not getattr(response, "ok", False):
+            raise MediaUnavailable("media HEAD preflight returned a non-success status")
+        return current_url
+    raise MediaUnavailable("media HEAD preflight exceeded redirect limit")
+
+
+def _target_cookies(request_context: Any, url: str) -> httpx.Cookies:
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    path = parsed.path or "/"
+    cookies = httpx.Cookies()
+    for cookie in request_context.storage_state().get("cookies", []):
+        domain = str(cookie.get("domain", "")).lstrip(".").lower()
+        cookie_path = str(cookie.get("path", "/"))
+        if (
+            not domain
+            or not (host == domain or host.endswith(f".{domain}"))
+            or not path.startswith(cookie_path)
+            or (bool(cookie.get("secure")) and parsed.scheme != "https")
+        ):
+            continue
+        cookies.set(
+            str(cookie["name"]),
+            str(cookie["value"]),
+            domain=domain,
+            path=cookie_path,
+        )
+    return cookies
+
+
 def download_media(
     request_context: Any,
     url: str,
     target: Path,
     max_bytes: int = MAX_MEDIA_BYTES,
+    *,
+    total_timeout_seconds: float = DOWNLOAD_TOTAL_TIMEOUT_SECONDS,
 ) -> Path:
     """Stream one media payload with cookies from the Playwright session."""
     partial = Path(f"{target}.partial")
     partial.unlink(missing_ok=True)
     if not 0 < max_bytes <= MAX_MEDIA_BYTES:
         raise ValueError(f"max_bytes must be between 1 and {MAX_MEDIA_BYTES}")
+    if total_timeout_seconds <= 0:
+        raise ValueError("total_timeout_seconds must be positive")
 
     target.parent.mkdir(parents=True, exist_ok=True)
-    cookies = httpx.Cookies()
-    for cookie in request_context.storage_state().get("cookies", []):
-        cookies.set(
-            cookie["name"],
-            cookie["value"],
-            domain=cookie.get("domain"),
-            path=cookie.get("path", "/"),
-        )
+    deadline = time.monotonic() + total_timeout_seconds
     try:
-        with httpx.Client(cookies=cookies, follow_redirects=True, timeout=20.0) as client:
-            with client.stream("GET", url) as response:
-                if not response.is_success:
-                    raise MediaUnavailable("media request returned a non-success status")
-                declared_length = _content_length(response.headers)
-                if declared_length is not None and declared_length > max_bytes:
-                    raise MediaTooLarge("declared media size exceeds the configured limit")
-                bytes_written = 0
-                with partial.open("xb") as handle:
-                    for chunk in response.iter_bytes():
-                        bytes_written += len(chunk)
-                        if bytes_written > max_bytes:
-                            raise MediaTooLarge("media size exceeds the configured limit")
-                        handle.write(chunk)
-                    handle.flush()
-                    os.fsync(handle.fileno())
+        current_url = _preflight_url(request_context, url, deadline)
+        cookies = _target_cookies(request_context, current_url)
+        with httpx.Client(cookies=cookies, follow_redirects=False, timeout=20.0) as client:
+            for _ in range(MAX_REDIRECT_HOPS + 1):
+                _check_deadline(deadline)
+                with client.stream("GET", current_url) as response:
+                    status = _response_status(response)
+                    if 300 <= status < 400:
+                        _check_deadline(deadline)
+                        current_url = _redirect_target(current_url, response.headers)
+                        continue
+                    if not response.is_success:
+                        raise MediaUnavailable("media request returned a non-success status")
+                    declared_length = _content_length(response.headers)
+                    if declared_length is not None and declared_length > max_bytes:
+                        raise MediaTooLarge("declared media size exceeds the configured limit")
+                    bytes_written = 0
+                    with partial.open("xb") as handle:
+                        for chunk in response.iter_bytes():
+                            _check_deadline(deadline)
+                            bytes_written += len(chunk)
+                            if bytes_written > max_bytes:
+                                raise MediaTooLarge("media size exceeds the configured limit")
+                            handle.write(chunk)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                break
+            else:
+                raise MediaUnavailable("media request exceeded redirect limit")
         os.replace(partial, target)
     except Exception:
         partial.unlink(missing_ok=True)
