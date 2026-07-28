@@ -188,8 +188,11 @@ def test_restore_published_after_regeneration_failure_preserves_metadata(
     [record] = store.claim_batch({"9"}, limit=1, max_attempts=3)
     store.mark_completed(record.video_id, "notes/nine.md", "sha256:nine")
     store.claim_completed_for_regeneration(["9"], max_attempts=3)
+    store.mark_completed(record.video_id, "notes/replaced.md", "sha256:replaced")
 
-    store.restore_published_after_regeneration_failure("9", "unsupported")
+    store.restore_published_after_regeneration_failure(
+        "9", "unsupported", "notes/nine.md", "sha256:nine"
+    )
 
     [preserved] = store.completed_notes()
     assert preserved.status is VideoStatus.COMPLETED

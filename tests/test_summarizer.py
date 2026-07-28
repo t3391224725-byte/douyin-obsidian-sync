@@ -75,7 +75,7 @@ def test_summarizer_publishes_only_exact_selected_evidence_text() -> None:
     ).summarize("title", transcript, ocr)
 
     source = {transcript[0].text, ocr[0].text}
-    assert card.overview == f"{transcript[0].text}\n{ocr[0].text}"
+    assert card.overview == f"{transcript[0].text}；\n{ocr[0].text}"
     assert card.key_points[0].text == f"{AUTHOR_PREFIX}{transcript[0].text}"
     assert card.facts[0].text == ocr[0].text
     assert card.actions == [transcript[0].text]
@@ -189,6 +189,38 @@ def test_summarizer_serializes_deterministic_evidence_ids() -> None:
     assert data["ocr"] == [
         {"evidence_id": 1, "timestamp": 3.0, "text": "screen text", "confidence": 0.92, "uncertain": False}
     ]
+
+
+def test_evidence_catalog_filters_short_entries_and_reassigns_dense_ids() -> None:
+    catalog = OllamaSummarizer._build_evidence_catalog(
+        [
+            TranscriptSegment(0, 1, "abc", False),
+            TranscriptSegment(1, 2, "useful evidence", False),
+        ],
+        [OcrLine(3, "xy", 0.9, False), OcrLine(4, "screen evidence", 0.9, False)],
+    )
+
+    assert [(entry.evidence_id, entry.text) for entry in catalog] == [
+        (0, "useful evidence"),
+        (1, "screen evidence"),
+    ]
+
+
+def test_summarizer_fails_closed_when_only_short_evidence_remains() -> None:
+    calls = 0
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200)
+
+    with pytest.raises(UngroundedOutput, match="evidence catalog"):
+        _summarizer(httpx.MockTransport(handler)).summarize(
+            "title",
+            [TranscriptSegment(0, 1, "abc", False)],
+            [OcrLine(2, "xy", 0.9, False)],
+        )
+    assert calls == 0
 
 
 def test_summarize_maps_ids_to_exact_source_text_and_attributes_points() -> None:

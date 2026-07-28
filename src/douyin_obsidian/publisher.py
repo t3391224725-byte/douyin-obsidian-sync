@@ -6,6 +6,7 @@ import os
 import re
 import tempfile
 import unicodedata
+from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path, PurePosixPath
 
@@ -22,6 +23,14 @@ _CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]")
 _WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{number}" for number in range(1, 10)), *(f"LPT{number}" for number in range(1, 10))}
 _MAX_VIDEO_ID_LENGTH = 128
 _REPARSE_POINT = 0x400
+
+
+@dataclass(frozen=True)
+class PublishedNoteSnapshot:
+    path: Path
+    relative_path: str
+    content_hash: str
+    content: bytes
 
 
 def safe_filename(generated_on: date, title: str, video_id: str) -> str:
@@ -174,6 +183,42 @@ def publish_note(
     return PublishedNote(path, relative_path, hashlib.sha256(content.encode("utf-8")).hexdigest())
 
 
+def snapshot_published_note(
+    config: AppConfig, video: VideoRecord
+) -> PublishedNoteSnapshot:
+    """Read and verify the exact publication that a regeneration may replace."""
+    if video.note_path is None or video.content_hash is None:
+        raise ValueError("published note metadata is required")
+    relative = _index_note_path(config, video.note_path)
+    video_id = _validated_video_id(video.video_id)
+    digest = hashlib.sha256(video_id.encode("ascii")).hexdigest()[:10]
+    expected_suffix = f"-{digest}-{video_id[-6:]}.md"
+    if relative is None or not relative.name.endswith(expected_suffix):
+        raise ValueError("existing note path does not match the selected video")
+    path = config.vault_root.joinpath(*relative.parts)
+    _validate_existing_vault_file(config.vault_root, path)
+    content = path.read_bytes()
+    actual_hash = hashlib.sha256(content).hexdigest()
+    if actual_hash != video.content_hash:
+        raise ValueError("stored published note hash does not match file")
+    return PublishedNoteSnapshot(path, relative.as_posix(), actual_hash, content)
+
+
+def restore_published_note(
+    config: AppConfig, snapshot: PublishedNoteSnapshot
+) -> None:
+    """Atomically restore verified pre-regeneration bytes to their original path."""
+    relative = _index_note_path(config, snapshot.relative_path)
+    expected_path = (
+        config.vault_root.joinpath(*relative.parts) if relative is not None else None
+    )
+    if expected_path is None or expected_path != snapshot.path:
+        raise ValueError("published note snapshot path is invalid")
+    if hashlib.sha256(snapshot.content).hexdigest() != snapshot.content_hash:
+        raise ValueError("published note snapshot hash is invalid")
+    _atomic_write_bytes(config.vault_root, snapshot.path, snapshot.content)
+
+
 def rebuild_index(
     config: AppConfig, completed: list[VideoRecord], synced_at: datetime
 ) -> None:
@@ -199,6 +244,10 @@ def rebuild_index(
 
 
 def _atomic_write(vault_root: Path, path: Path, content: str) -> None:
+    _atomic_write_bytes(vault_root, path, content.encode("utf-8"))
+
+
+def _atomic_write_bytes(vault_root: Path, path: Path, content: bytes) -> None:
     vault_root.mkdir(parents=True, exist_ok=True)
     vault = vault_root.resolve(strict=True)
     _reject_reparse_point(vault_root)
@@ -206,7 +255,7 @@ def _atomic_write(vault_root: Path, path: Path, content: str) -> None:
     descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     temporary = Path(temporary_name)
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+        with os.fdopen(descriptor, "wb") as handle:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
@@ -215,6 +264,26 @@ def _atomic_write(vault_root: Path, path: Path, content: str) -> None:
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
+
+
+def _validate_existing_vault_file(vault_root: Path, path: Path) -> None:
+    vault = vault_root.resolve(strict=True)
+    try:
+        relative = path.relative_to(vault)
+    except ValueError as error:
+        raise ValueError("published note must stay under vault") from error
+    current = vault
+    _reject_reparse_point(current)
+    for component in relative.parts:
+        current = current / component
+        if not current.exists() and not current.is_symlink():
+            raise ValueError("published note file does not exist")
+        _reject_reparse_point(current)
+    if not path.is_file():
+        raise ValueError("published note path is not a file")
+    resolved = path.resolve(strict=True)
+    if not resolved.is_relative_to(vault):
+        raise ValueError("published note must stay under vault")
 
 
 def _vault_relative_path(value: str) -> PurePosixPath:

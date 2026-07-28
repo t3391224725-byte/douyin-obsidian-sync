@@ -15,7 +15,9 @@ from douyin_obsidian.publisher import (
     publish_note,
     find_published_note,
     render_note,
+    restore_published_note,
     safe_filename,
+    snapshot_published_note,
 )
 from douyin_obsidian.summarizer import GroundedPoint, KnowledgeCard, SOURCE_WARNING
 
@@ -247,3 +249,43 @@ def test_publish_refuses_notes_root_symlink_escape_when_supported(tmp_path: Path
         publish_note(config, video(), card(), transcript(), ocr(), date(2026, 7, 28))
 
     assert not list(outside.iterdir())
+
+
+def test_published_note_snapshot_restores_exact_bytes_after_replacement(
+    tmp_path: Path,
+) -> None:
+    config = config_for(tmp_path / "vault")
+    published = publish_note(
+        config, video(), card(), transcript(), ocr(), date(2026, 7, 28)
+    )
+    old_bytes = published.path.read_bytes()
+    record = replace(
+        video(),
+        status=VideoStatus.PROCESSING,
+        note_path=published.relative_path,
+        content_hash=published.content_hash,
+    )
+    snapshot = snapshot_published_note(config, record)
+    published.path.write_bytes(b"replacement")
+
+    restore_published_note(config, snapshot)
+
+    assert published.path.read_bytes() == old_bytes
+    assert snapshot.relative_path == published.relative_path
+    assert snapshot.content_hash == published.content_hash
+
+
+def test_published_note_snapshot_rejects_stale_database_hash(tmp_path: Path) -> None:
+    config = config_for(tmp_path / "vault")
+    published = publish_note(
+        config, video(), card(), transcript(), ocr(), date(2026, 7, 28)
+    )
+    record = replace(
+        video(),
+        status=VideoStatus.PROCESSING,
+        note_path=published.relative_path,
+        content_hash="0" * 64,
+    )
+
+    with pytest.raises(ValueError, match="hash"):
+        snapshot_published_note(config, record)

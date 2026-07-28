@@ -255,7 +255,9 @@ class OllamaSummarizer:
             return grounded
 
         return KnowledgeCard(
-            overview="\n".join(selected_text(value) for value in draft.overview_evidence_ids),
+            overview="；\n".join(
+                selected_text(value) for value in draft.overview_evidence_ids
+            ),
             key_points=points(draft.key_point_evidence_ids, attribute=True),
             facts=points(draft.fact_evidence_ids),
             actions=(
@@ -316,7 +318,7 @@ class OllamaSummarizer:
         entries: list[EvidenceEntry] = []
         for segment in transcript:
             text = segment.text.strip()
-            if text:
+            if len(_normalize_whitespace(text)) >= _MIN_EVIDENCE_LENGTH:
                 entries.append(
                     EvidenceEntry(
                         evidence_id=len(entries),
@@ -329,7 +331,7 @@ class OllamaSummarizer:
                 )
         for line in ocr:
             text = line.text.strip()
-            if text:
+            if len(_normalize_whitespace(text)) >= _MIN_EVIDENCE_LENGTH:
                 entries.append(
                     EvidenceEntry(
                         evidence_id=len(entries),
