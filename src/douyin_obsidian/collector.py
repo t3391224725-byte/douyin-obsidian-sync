@@ -7,7 +7,7 @@ from douyin_obsidian.browser import require_logged_in
 from douyin_obsidian.models import DiscoveredVideo
 
 
-VIDEO_RE = re.compile(r"https?://(?:www\.)?douyin\.com/video/(\d+)")
+VIDEO_RE = re.compile(r"https?://(?:www\.)?douyin\.com/video/(\d+)(?=$|[/?#])")
 
 
 def extract_video_id(url: str) -> str | None:
@@ -69,6 +69,8 @@ def collect_recent(page: Any, collection_url: str, limit: int) -> list[Discovere
         if len(collected) == limit:
             break
         scrolls_without_new_items = 0 if new_items else scrolls_without_new_items + 1
+        if scrolls_without_new_items == 3:
+            break
         page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
 
     return collected

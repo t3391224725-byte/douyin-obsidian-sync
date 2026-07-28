@@ -7,6 +7,10 @@ def test_extract_video_id_accepts_only_normal_video_urls() -> None:
     assert extract_video_id("javascript:void(0)") is None
 
 
+def test_extract_video_id_rejects_a_non_numeric_suffix() -> None:
+    assert extract_video_id("https://www.douyin.com/video/123abc") is None
+
+
 def test_parse_anchor_rows_deduplicates_and_preserves_page_order() -> None:
     rows = [
         {"href": "https://www.douyin.com/video/2", "text": "第二条", "aria": ""},
@@ -86,3 +90,11 @@ def test_collect_recent_reads_normal_videos_in_order_and_stops_at_limit() -> Non
     ]
     assert page.goto_calls == [(page.url, "domcontentloaded")]
     assert page.scrolls == 1
+
+
+def test_collect_recent_does_not_scroll_after_the_third_empty_scan() -> None:
+    page = FakeCollectionPage([[]])
+
+    assert collect_recent(page, page.url, limit=1) == []
+
+    assert page.scrolls == 2
