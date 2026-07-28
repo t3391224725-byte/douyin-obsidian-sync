@@ -307,6 +307,86 @@ def test_preflight_uses_remaining_deadline_as_head_timeout(
     assert seen == [2_500]
 
 
+def test_download_snapshots_playwright_state_before_worker_and_filters_manual_headers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    import douyin_obsidian.media as media
+
+    worker_threads: list[int] = []
+    forwarded: list[dict[str, str]] = []
+
+    class HeadResponse:
+        status = 200
+        ok = True
+        headers: dict[str, str] = {}
+
+    class Response:
+        status_code = 200
+        is_success = True
+        headers: dict[str, str] = {}
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args: object) -> None: return None
+        async def aiter_bytes(self):
+            worker_threads.append(threading.get_ident())
+            yield b"ok"
+
+    class Client:
+        def __init__(self, **kwargs: object) -> None: pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args: object) -> None: return None
+        def stream(self, *args: object, **kwargs: object) -> Response:
+            forwarded.append(kwargs["headers"])
+            return Response()
+
+    class Context:
+        def head(self, *args: object, **kwargs: object) -> HeadResponse: return HeadResponse()
+        def storage_state(self) -> dict[str, list[dict[str, str]]]:
+            assert threading.get_ident() == threading.main_thread().ident
+            return {"cookies": []}
+
+    monkeypatch.setattr(media.httpx, "AsyncClient", Client)
+    source = MediaSource("https://cdn.example/video.mp4", (("Accept", "video/*"), ("Cookie", "secret")))
+    assert download_media(Context(), source, tmp_path / "video.mp4").read_bytes() == b"ok"
+    assert worker_threads and worker_threads[0] != threading.main_thread().ident
+    assert forwarded == [{"Accept": "video/*"}]
+
+
+def test_download_runs_while_sync_playwright_is_active(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from playwright.sync_api import sync_playwright
+    import douyin_obsidian.media as media
+
+    class HeadResponse:
+        status = 200
+        ok = True
+        headers: dict[str, str] = {}
+
+    class Response:
+        status_code = 200
+        is_success = True
+        headers: dict[str, str] = {}
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args: object) -> None: return None
+        async def aiter_bytes(self): yield b"ok"
+
+    class Client:
+        def __init__(self, **kwargs: object) -> None: pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args: object) -> None: return None
+        def stream(self, *args: object, **kwargs: object) -> Response: return Response()
+
+    class Context:
+        def head(self, *args: object, **kwargs: object) -> HeadResponse: return HeadResponse()
+        def storage_state(self) -> dict[str, list[object]]: return {"cookies": []}
+
+    monkeypatch.setattr(media.httpx, "AsyncClient", Client)
+    playwright = sync_playwright().start()
+    try:
+        assert download_media(Context(), "https://cdn.example/video.mp4", tmp_path / "video.mp4").is_file()
+    finally:
+        playwright.stop()
+
+
 def test_download_rejects_oversize_before_writing(tmp_path: Path) -> None:
     class Response:
         is_success = True

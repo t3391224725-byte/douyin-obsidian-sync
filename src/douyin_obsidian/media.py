@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import time
 import asyncio
+import threading
 from dataclasses import dataclass
 from uuid import uuid4
 from pathlib import Path
@@ -191,12 +192,12 @@ def _preflight_url(request_context: Any, url: str, deadline: float) -> str:
     raise MediaUnavailable("media HEAD preflight exceeded redirect limit")
 
 
-def _target_cookies(request_context: Any, url: str) -> httpx.Cookies:
+def _target_cookies(cookie_snapshot: list[dict[str, Any]], url: str) -> httpx.Cookies:
     parsed = urlparse(url)
     host = parsed.hostname or ""
     path = parsed.path or "/"
     cookies = httpx.Cookies()
-    for cookie in request_context.storage_state().get("cookies", []):
+    for cookie in cookie_snapshot:
         domain = str(cookie.get("domain", "")).lstrip(".").lower()
         cookie_path = str(cookie.get("path", "/"))
         if (
@@ -216,19 +217,19 @@ def _target_cookies(request_context: Any, url: str) -> httpx.Cookies:
 
 
 async def _download_media_async(
-    request_context: Any,
     source: MediaSource,
+    cookie_snapshot: list[dict[str, Any]],
     target: Path,
     deadline: float,
     max_bytes: int,
 ) -> Path:
-    current_url = _preflight_url(request_context, source.url, deadline)
+    current_url = source.url
     try:
         async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
             async with httpx.AsyncClient(follow_redirects=False, timeout=20.0) as client:
                 for _ in range(MAX_REDIRECT_HOPS + 1):
                     _check_deadline(deadline)
-                    cookies = _target_cookies(request_context, current_url)
+                    cookies = _target_cookies(cookie_snapshot, current_url)
                     async with client.stream(
                         "GET",
                         current_url,
@@ -278,21 +279,41 @@ def download_media(
         raise ValueError(f"max_bytes must be between 1 and {MAX_MEDIA_BYTES}")
     if total_timeout_seconds <= 0:
         raise ValueError("total_timeout_seconds must be positive")
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        pass
-    else:
-        raise RuntimeError("download_media cannot run inside an active event loop")
-
     target.parent.mkdir(parents=True, exist_ok=True)
     source = url if isinstance(url, MediaSource) else MediaSource(url)
+    source = MediaSource(source.url, _safe_source_headers(dict(source.headers)))
     deadline = time.monotonic() + total_timeout_seconds
+    final_url = _preflight_url(request_context, source.url, deadline)
+    cookie_snapshot = list(request_context.storage_state().get("cookies", []))
+    worker_source = MediaSource(final_url, source.headers)
+    result: dict[str, Path | BaseException] = {}
+    completed = threading.Event()
+
+    def run_worker() -> None:
+        try:
+            result["path"] = asyncio.run(
+                _download_media_async(worker_source, cookie_snapshot, target, deadline, max_bytes)
+            )
+        except BaseException as error:
+            result["error"] = error
+        finally:
+            if "path" not in result:
+                partial.unlink(missing_ok=True)
+            completed.set()
+
+    worker = threading.Thread(target=run_worker, name="douyin-media-download", daemon=True)
+    worker.start()
     try:
-        asyncio.run(_download_media_async(request_context, source, target, deadline, max_bytes))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not completed.wait(remaining):
+            raise MediaUnavailable("media download deadline exceeded")
+        worker.join(timeout=0)
+        if error := result.get("error"):
+            raise error
         os.replace(partial, target)
     except Exception:
-        partial.unlink(missing_ok=True)
+        if completed.is_set():
+            partial.unlink(missing_ok=True)
         raise
     return target
 
