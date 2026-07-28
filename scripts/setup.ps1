@@ -19,7 +19,7 @@ if (-not (Test-Path -LiteralPath $chromeExe -PathType Leaf)) {
     throw "Google Chrome was not found at $chromeExe."
 }
 
-uv sync --python 3.12
+uv sync --locked --python 3.12
 Assert-LastExitCode 'uv sync'
 
 if (-not (Test-Path -LiteralPath $pythonExe -PathType Leaf)) {
@@ -35,8 +35,8 @@ Assert-LastExitCode 'FFmpeg resolution'
 & $pythonExe -m douyin_obsidian prepare-models
 Assert-LastExitCode 'Local model preparation'
 
-uv run pytest -v
+uv run --locked pytest -v
 Assert-LastExitCode 'Test suite'
 
-uv run python -m douyin_obsidian validate
+uv run --locked python -m douyin_obsidian validate
 Assert-LastExitCode 'CLI validation'

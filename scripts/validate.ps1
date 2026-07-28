@@ -18,5 +18,5 @@ Set-Location -LiteralPath $projectRoot
 & $pythonExe -m douyin_obsidian validate
 Assert-LastExitCode 'CLI validation'
 
-uv run pytest -q
+uv run --locked pytest -q
 Assert-LastExitCode 'Test suite'

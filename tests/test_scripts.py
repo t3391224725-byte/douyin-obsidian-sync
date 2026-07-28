@@ -34,14 +34,23 @@ def test_login_script_starts_cli_login_without_credentials() -> None:
 def test_setup_script_checks_tools_prepares_models_and_runs_validation() -> None:
     script = (PROJECT_ROOT / "scripts" / "setup.ps1").read_text(encoding="utf-8")
     for required in (
-        "uv sync --python 3.12",
+        "uv sync --locked --python 3.12",
         "prepare-models",
         "ollama show qwen3:4b-instruct",
         "imageio_ffmpeg",
-        "uv run pytest",
-        "uv run python -m douyin_obsidian validate",
+        "uv run --locked pytest",
+        "uv run --locked python -m douyin_obsidian validate",
     ):
         assert required in script
+
+
+def test_uv_commands_are_locked_against_lockfile_changes() -> None:
+    for script_name in SCRIPTS:
+        script = (PROJECT_ROOT / "scripts" / script_name).read_text(encoding="utf-8")
+        for line in script.splitlines():
+            command = line.strip()
+            if command.startswith("uv sync") or command.startswith("uv run"):
+                assert "--locked" in command or "--frozen" in command
 
 
 def test_scripts_do_not_handle_secrets_or_export_browser_state(script_text: str) -> None:
