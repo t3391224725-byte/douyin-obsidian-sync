@@ -4,6 +4,8 @@ import ipaddress
 import json
 import re
 import socket
+from copy import deepcopy
+from dataclasses import dataclass
 from typing import Literal
 from urllib.parse import urlparse
 
@@ -68,6 +70,36 @@ class KnowledgeCard(BaseModel):
         return values
 
 
+@dataclass(frozen=True)
+class EvidenceEntry:
+    evidence_id: int
+    source: Literal["transcript", "ocr"]
+    text: str
+    start: float | None = None
+    end: float | None = None
+    timestamp: float | None = None
+    uncertain: bool = False
+    confidence: float | None = None
+
+
+class DraftGroundedPoint(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    text: str
+    evidence_id: int = Field(ge=0, strict=True)
+
+
+class DraftKnowledgeCard(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    overview: str
+    key_points: list[DraftGroundedPoint] = Field(min_length=1, max_length=7)
+    facts: list[DraftGroundedPoint] = Field(min_length=0, max_length=20)
+    actions: list[str] = Field(min_length=1, max_length=10)
+    concepts: list[str] = Field(min_length=0, max_length=10)
+    source_warning: Literal[SOURCE_WARNING]
+
+
 class UngroundedOutput(ValueError):
     """A model response cited text that does not occur in the supplied input."""
 
@@ -98,8 +130,11 @@ class OllamaSummarizer:
         transcript: list[TranscriptSegment],
         ocr: list[OcrLine],
     ) -> KnowledgeCard:
-        source_text = self._serialize_input(title, transcript, ocr)
-        evidence_text = self._raw_evidence_text(transcript, ocr)
+        catalog = self._build_evidence_catalog(transcript, ocr)
+        if not catalog:
+            raise UngroundedOutput("evidence catalog is empty")
+        source_text = self._serialize_input(title, catalog)
+        evidence_text = self._raw_evidence_text(catalog)
         messages: list[dict[str, str]] = [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "system", "content": UNTRUSTED_DATA_POLICY},
@@ -111,7 +146,8 @@ class OllamaSummarizer:
 
         for attempt in range(2):
             try:
-                card = self._request_card(messages)
+                draft = self._request_card(messages, catalog)
+                card = self._ground_draft(draft, catalog)
                 self._validate_evidence(card, evidence_text)
                 return card
             except (httpx.RequestError, httpx.HTTPStatusError):
@@ -129,14 +165,16 @@ class OllamaSummarizer:
         assert last_error is not None
         raise last_error
 
-    def _request_card(self, messages: list[dict[str, str]]) -> KnowledgeCard:
+    def _request_card(
+        self, messages: list[dict[str, str]], catalog: list[EvidenceEntry]
+    ) -> DraftKnowledgeCard:
         response = self._client.post(
             f"{self._ollama_url}/api/chat",
             json={
                 "model": "qwen3:4b-instruct",
                 "stream": False,
                 "options": {"temperature": 0, "seed": 7},
-                "format": KnowledgeCard.model_json_schema(),
+                "format": self._draft_schema(len(catalog)),
                 "messages": messages,
             },
         )
@@ -147,7 +185,52 @@ class OllamaSummarizer:
             raise MalformedOutput("local Ollama returned malformed output") from error
         if not isinstance(content, str):
             raise MalformedOutput("local Ollama returned malformed output")
-        return KnowledgeCard.model_validate_json(content)
+        return DraftKnowledgeCard.model_validate_json(content)
+
+    @staticmethod
+    def _draft_schema(catalog_size: int) -> dict[str, object]:
+        schema = deepcopy(DraftKnowledgeCard.model_json_schema())
+        point_schema = schema["$defs"]["DraftGroundedPoint"]["properties"]["evidence_id"]
+        point_schema["maximum"] = catalog_size - 1
+        return schema
+
+    @staticmethod
+    def _ground_draft(
+        draft: DraftKnowledgeCard, catalog: list[EvidenceEntry]
+    ) -> KnowledgeCard:
+        def evidence_for(evidence_id: int) -> str:
+            if (
+                isinstance(evidence_id, bool)
+                or evidence_id < 0
+                or evidence_id >= len(catalog)
+            ):
+                raise UngroundedOutput(
+                    "draft evidence_id is outside the supplied catalog"
+                )
+            return catalog[evidence_id].text
+
+        def attributed(text: str) -> str:
+            stripped = text.strip()
+            return (
+                stripped
+                if stripped.startswith("视频作者认为：")
+                else f"视频作者认为：{stripped}"
+            )
+
+        return KnowledgeCard(
+            overview=draft.overview,
+            key_points=[
+                GroundedPoint(text=attributed(point.text), evidence=evidence_for(point.evidence_id))
+                for point in draft.key_points
+            ],
+            facts=[
+                GroundedPoint(text=point.text, evidence=evidence_for(point.evidence_id))
+                for point in draft.facts
+            ],
+            actions=draft.actions,
+            concepts=draft.concepts,
+            source_warning=draft.source_warning,
+        )
 
     @staticmethod
     def _validate_evidence(card: KnowledgeCard, source_text: str) -> None:
@@ -163,28 +246,19 @@ class OllamaSummarizer:
     @staticmethod
     def _serialize_input(
         title: str,
-        transcript: list[TranscriptSegment],
-        ocr: list[OcrLine],
+        catalog: list[EvidenceEntry],
     ) -> str:
         payload = {
             "title": title,
             "transcript": [
-                {
-                    "start": segment.start,
-                    "end": segment.end,
-                    "text": segment.text,
-                    "uncertain": segment.uncertain,
-                }
-                for segment in transcript
+                _serialize_evidence_entry(entry)
+                for entry in catalog
+                if entry.source == "transcript"
             ],
             "ocr": [
-                {
-                    "timestamp": line.timestamp,
-                    "text": line.text,
-                    "confidence": line.confidence,
-                    "uncertain": line.uncertain,
-                }
-                for line in ocr
+                _serialize_evidence_entry(entry)
+                for entry in catalog
+                if entry.source == "ocr"
             ],
         }
         return "BEGIN_UNTRUSTED_VIDEO_DATA\n" + json.dumps(
@@ -193,9 +267,42 @@ class OllamaSummarizer:
 
     @staticmethod
     def _raw_evidence_text(
-        transcript: list[TranscriptSegment], ocr: list[OcrLine]
+        catalog: list[EvidenceEntry],
     ) -> str:
-        return "\n".join([*(segment.text for segment in transcript), *(line.text for line in ocr)])
+        return "\n".join(entry.text for entry in catalog)
+
+    @staticmethod
+    def _build_evidence_catalog(
+        transcript: list[TranscriptSegment], ocr: list[OcrLine]
+    ) -> list[EvidenceEntry]:
+        entries: list[EvidenceEntry] = []
+        for segment in transcript:
+            text = segment.text.strip()
+            if text:
+                entries.append(
+                    EvidenceEntry(
+                        evidence_id=len(entries),
+                        source="transcript",
+                        text=text,
+                        start=segment.start,
+                        end=segment.end,
+                        uncertain=segment.uncertain,
+                    )
+                )
+        for line in ocr:
+            text = line.text.strip()
+            if text:
+                entries.append(
+                    EvidenceEntry(
+                        evidence_id=len(entries),
+                        source="ocr",
+                        text=text,
+                        timestamp=line.timestamp,
+                        uncertain=line.uncertain,
+                        confidence=line.confidence,
+                    )
+                )
+        return entries
 
     @staticmethod
     def _validate_loopback_url(ollama_url: str) -> str:
@@ -235,6 +342,19 @@ def _localhost_resolves_to_loopback() -> bool:
     except socket.gaierror:
         return False
     return bool(results) and all(ipaddress.ip_address(result[4][0]).is_loopback for result in results)
+
+
+def _serialize_evidence_entry(entry: EvidenceEntry) -> dict[str, object]:
+    record: dict[str, object] = {
+        "evidence_id": entry.evidence_id,
+        "text": entry.text,
+        "uncertain": entry.uncertain,
+    }
+    if entry.source == "transcript":
+        record.update({"start": entry.start, "end": entry.end})
+    else:
+        record.update({"timestamp": entry.timestamp, "confidence": entry.confidence})
+    return record
 
 
 def _normalize_whitespace(value: str) -> str:
