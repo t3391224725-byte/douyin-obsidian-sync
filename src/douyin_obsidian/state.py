@@ -1,6 +1,6 @@
 import sqlite3
 from datetime import datetime, timezone
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from douyin_obsidian.models import DiscoveredVideo, VideoRecord, VideoStatus
 
@@ -86,7 +86,7 @@ class StateStore:
                 f"""
                 SELECT * FROM videos
                 WHERE status = ? AND attempts < ?
-                ORDER BY {priority}, discovery_rank ASC, first_seen DESC
+                ORDER BY {priority}, discovery_rank ASC, first_seen DESC, video_id ASC
                 LIMIT ?
                 """,
                 (VideoStatus.PENDING.value, max_attempts, *priority_parameters, limit),
@@ -149,7 +149,7 @@ class StateStore:
                 """
                 SELECT * FROM videos
                 WHERE status = ? AND note_path IS NOT NULL
-                ORDER BY first_seen DESC
+                ORDER BY first_seen DESC, video_id ASC
                 """,
                 (VideoStatus.COMPLETED.value,),
             ).fetchall()
@@ -176,7 +176,17 @@ class StateStore:
 
     @staticmethod
     def _relative_posix_path(note_path: str) -> str:
-        path = Path(note_path)
-        if path.is_absolute() or PureWindowsPath(note_path).is_absolute():
+        normalized = note_path.replace("\\", "/")
+        posix_path = PurePosixPath(normalized)
+        windows_path = PureWindowsPath(note_path)
+        components = normalized.split("/")
+        if (
+            not normalized
+            or normalized == "."
+            or posix_path.is_absolute()
+            or windows_path.is_absolute()
+            or windows_path.drive
+            or any(component in {".", ".."} for component in components)
+        ):
             raise ValueError("note_path must be vault-relative")
-        return note_path.replace("\\", "/")
+        return str(posix_path)
