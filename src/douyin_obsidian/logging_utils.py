@@ -31,7 +31,9 @@ def configure_logging(logs_dir: Path, retention_days: int) -> logging.Logger:
     logger = logging.getLogger("douyin_obsidian")
     logger.setLevel(logging.INFO)
     logger.propagate = False
-    logger.handlers.clear()
+    for old_handler in logger.handlers[:]:
+        logger.removeHandler(old_handler)
+        old_handler.close()
     redaction = _RedactFilter()
     handler = TimedRotatingFileHandler(
         logs_dir / "sync.log", when="midnight", backupCount=retention_days, encoding="utf-8"

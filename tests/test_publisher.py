@@ -102,6 +102,14 @@ def test_find_published_note_uses_full_id_digest_and_validates_layout(tmp_path: 
     assert found == note
 
 
+def test_find_published_note_ignores_matching_suffix_with_wrong_canonical_link(tmp_path: Path) -> None:
+    config = config_for(tmp_path / "vault")
+    path = config.notes_root / "2026-07" / safe_filename(date(2026, 7, 28), "manual", "123456789")
+    path.parent.mkdir(parents=True)
+    path.write_text("# manual\n\n[原视频](https://www.douyin.com/video/999999999)\n", encoding="utf-8")
+    assert find_published_note(config, video()) is None
+
+
 def test_render_note_has_only_required_content_in_required_order() -> None:
     rendered = render_note(video(), card(), transcript(), ocr())
     sections = ["\u5185\u5bb9\u6982\u8ff0", "\u5173\u952e\u89c2\u70b9", "\u4e8b\u5b9e\u3001\u6570\u636e\u4e0e\u6848\u4f8b", "\u53ef\u884c\u52a8\u5efa\u8bae", "\u76f8\u5173\u77e5\u8bc6\u70b9"]

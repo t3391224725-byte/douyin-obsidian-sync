@@ -159,6 +159,19 @@ def test_existing_published_note_reconciles_without_media_after_crash(tmp_path):
     assert len(list(settings.notes_root.rglob("*.md"))) == 1
 
 
+def test_wrong_link_digest_candidate_is_not_reconciled_and_media_proceeds(tmp_path):
+    from datetime import date
+    from douyin_obsidian.publisher import find_published_note, safe_filename
+    settings = config(tmp_path); state = State(); events = []
+    candidate = settings.notes_root / "2026-07" / safe_filename(date(2026, 7, 28), "manual", "123")
+    candidate.parent.mkdir(parents=True)
+    candidate.write_text("[原视频](https://www.douyin.com/video/999)\n", encoding="utf-8")
+    services = service_bundle(state, events)
+    services.publisher.find_published = lambda item: find_published_note(settings, item)
+    assert process_one(settings, services, Session(), record()).status is VideoStatus.COMPLETED
+    assert "media" in events
+
+
 @__import__("pytest").mark.parametrize("discovery_limit,process_limit", [(0, 1), (101, 1), (1, -1), (1, 21)])
 def test_run_once_rejects_limits_outside_contract(tmp_path, discovery_limit, process_limit):
     import pytest

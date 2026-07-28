@@ -1,4 +1,5 @@
 import logging
+from logging.handlers import TimedRotatingFileHandler
 
 from douyin_obsidian.logging_utils import configure_logging
 
@@ -19,3 +20,11 @@ def test_logs_redact_urls_and_local_paths(tmp_path):
     logger.warning("https://example.test/media?q=secret C:\\Users\\secret\\file \\server\\share\\x file:///C:/private")
     text = (tmp_path / "sync.log").read_text(encoding="utf-8")
     assert "example.test" not in text and "C:\\Users" not in text and "server\\share" not in text
+
+
+def test_reconfiguration_closes_old_file_handler_without_growing_handlers(tmp_path):
+    logger = configure_logging(tmp_path, retention_days=2)
+    old_file_handler = next(handler for handler in logger.handlers if isinstance(handler, TimedRotatingFileHandler))
+    configure_logging(tmp_path, retention_days=2)
+    assert old_file_handler._closed
+    assert len(logger.handlers) == 2

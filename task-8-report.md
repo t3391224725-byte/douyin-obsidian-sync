@@ -20,3 +20,9 @@ Verification after fixes:
 - Focused logging, pipeline, CLI, and publisher tests: 27 passed, 1 skipped.
 - Full suite: 121 passed, 1 skipped.
 - CLI help and pure-import smokes: passed.
+
+## Final reconciliation and logging fixes
+
+Repeated logging configuration now removes and closes each prior handler. Publication reconciliation verifies the exact canonical original-video link in UTF-8 note content in addition to the full-ID digest suffix, so manual or corrupt same-suffix files are ignored.
+
+Final verification: focused tests 27 passed, 1 skipped; full suite 125 passed, 1 skipped; CLI help and pure smoke passed.

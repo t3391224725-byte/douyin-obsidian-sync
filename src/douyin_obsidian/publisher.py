@@ -52,6 +52,7 @@ def find_published_note(config: AppConfig, video: VideoRecord) -> PublishedNote 
     if not root.exists() or root.is_symlink():
         return None
     resolved_root = root.resolve(strict=True)
+    expected_link = f"[原视频](https://www.douyin.com/video/{video_id})"
     matches: list[Path] = []
     for path in root.rglob(f"*{suffix}"):
         if not path.is_file() or path.is_symlink():
@@ -62,7 +63,12 @@ def find_published_note(config: AppConfig, video: VideoRecord) -> PublishedNote 
         except ValueError:
             continue
         if len(relative.parts) == 2 and _MONTH.fullmatch(relative.parts[0]) and resolved.name.endswith(suffix):
-            matches.append(resolved)
+            try:
+                content = resolved.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            if expected_link in content:
+                matches.append(resolved)
     if not matches:
         return None
     if len(matches) != 1:
