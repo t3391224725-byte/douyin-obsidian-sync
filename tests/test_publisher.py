@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+from dataclasses import replace
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -76,6 +78,17 @@ def test_safe_filename_is_legal_bounded_and_suffixes_video_id() -> None:
     assert not set('<>:"/\\|?*').intersection(name)
 
 
+def test_safe_filename_distinguishes_full_ids_and_rejects_malformed_or_huge_ids() -> None:
+    first = safe_filename(date(2026, 7, 28), "same", "123456789")
+    second = safe_filename(date(2026, 7, 28), "same", "987456789")
+
+    assert first != second
+    assert first.endswith("-456789.md") and second.endswith("-456789.md")
+    for invalid in ("", "123abc", "1" * 1000):
+        with pytest.raises(ValueError):
+            safe_filename(date(2026, 7, 28), "title", invalid)
+
+
 def test_render_note_has_only_required_content_in_required_order() -> None:
     rendered = render_note(video(), card(), transcript(), ocr())
     sections = ["\u5185\u5bb9\u6982\u8ff0", "\u5173\u952e\u89c2\u70b9", "\u4e8b\u5b9e\u3001\u6570\u636e\u4e0e\u6848\u4f8b", "\u53ef\u884c\u52a8\u5efa\u8bae", "\u76f8\u5173\u77e5\u8bc6\u70b9"]
@@ -112,11 +125,12 @@ def test_invalid_note_validation_leaves_existing_target_unchanged(tmp_path: Path
 
 def test_rebuild_index_is_deterministic_and_lists_completed_notes_only(tmp_path: Path) -> None:
     config = config_for(tmp_path / "vault")
+    notes_prefix = config.notes_root.relative_to(config.vault_root).as_posix()
     completed = [
-        video("100000002", "later").__class__(**{**video("100000002", "later").__dict__, "note_path": "\u6296\u97f3\u6536\u85cf/\u89c6\u9891\u7b14\u8bb0/2026-07/2026-07-28-later-000002.md"}),
-        video("100000001", "older").__class__(**{**video("100000001", "older").__dict__, "note_path": "\u6296\u97f3\u6536\u85cf/\u89c6\u9891\u7b14\u8bb0/2026-06/2026-06-01-older-000001.md"}),
-        video("100000003", "first").__class__(**{**video("100000003", "first").__dict__, "note_path": "\u6296\u97f3\u6536\u85cf/\u89c6\u9891\u7b14\u8bb0/2026-07/2026-07-28-first-000003.md"}),
-        video("100000004", "ignored").__class__(**{**video("100000004", "ignored").__dict__, "status": VideoStatus.FAILED, "last_error": "failed reason", "note_path": "\u6296\u97f3\u6536\u85cf/\u89c6\u9891\u7b14\u8bb0/2026-07/ignored.md"}),
+        video("100000002", "later").__class__(**{**video("100000002", "later").__dict__, "note_path": f"{notes_prefix}/2026-07/2026-07-28-later-000002.md"}),
+        video("100000001", "older").__class__(**{**video("100000001", "older").__dict__, "note_path": f"{notes_prefix}/2026-06/2026-06-01-older-000001.md"}),
+        video("100000003", "first").__class__(**{**video("100000003", "first").__dict__, "note_path": f"{notes_prefix}/2026-07/2026-07-28-first-000003.md"}),
+        video("100000004", "ignored").__class__(**{**video("100000004", "ignored").__dict__, "status": VideoStatus.FAILED, "last_error": "failed reason", "note_path": f"{notes_prefix}/2026-07/ignored.md"}),
     ]
     first_sync = datetime(2026, 7, 28, 12, tzinfo=timezone.utc)
     second_sync = datetime(2026, 7, 29, 12, tzinfo=timezone.utc)
@@ -133,3 +147,56 @@ def test_rebuild_index_is_deterministic_and_lists_completed_notes_only(tmp_path:
     assert "skipped" not in first
     assert "reason" not in first
     assert "#tag" not in first
+
+
+def test_publish_uses_canonical_video_url_and_escapes_adversarial_markdown(tmp_path: Path) -> None:
+    config = config_for(tmp_path / "vault")
+    hostile = replace(
+        video(title="#tag\n## injected </details> [link]|pipe"),
+        url="https://attacker.test/not-a-video",
+    )
+    hostile_card = card().model_copy(
+        update={"overview": "## injected\n</details>", "actions": ["#tag\n- injected"]}
+    )
+
+    rendered = render_note(hostile, hostile_card, [TranscriptSegment(0, 1, "</details>\n#tag", False)], ocr())
+
+    assert "[\u539f\u89c6\u9891](https://www.douyin.com/video/123456789)" in rendered
+    assert "attacker.test" not in rendered
+    assert rendered.count("<details>") == 1
+    assert rendered.count("</details>") == 1
+    assert "\n## injected" not in rendered
+    assert "\n#tag" not in rendered
+
+
+def test_rebuild_index_ignores_paths_outside_the_notes_root_and_escapes_aliases(tmp_path: Path) -> None:
+    config = config_for(tmp_path / "vault")
+    valid = replace(
+        video("123456789", "alias]]|#tag\n## injected"),
+        note_path=f"{config.notes_root.relative_to(config.vault_root).as_posix()}/2026-07/a.md",
+    )
+    outside = replace(video("123456788", "outside"), note_path="other/2026-07/outside.md")
+    traversal = replace(video("123456787", "traversal"), note_path="../outside.md")
+
+    rebuild_index(config, [valid, outside, traversal], datetime(2026, 7, 28, tzinfo=timezone.utc))
+    content = config.index_path.read_text(encoding="utf-8")
+
+    assert "outside.md" not in content and "traversal" not in content
+    assert "\n## injected" not in content
+    assert "alias]]" not in content
+
+
+def test_publish_refuses_notes_root_symlink_escape_when_supported(tmp_path: Path) -> None:
+    config = config_for(tmp_path / "vault")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    config.notes_root.parent.mkdir(parents=True)
+    try:
+        os.symlink(outside, config.notes_root, target_is_directory=True)
+    except (NotImplementedError, OSError):
+        pytest.skip("symlink creation is unavailable")
+
+    with pytest.raises(ValueError, match="vault"):
+        publish_note(config, video(), card(), transcript(), ocr(), date(2026, 7, 28))
+
+    assert not list(outside.iterdir())

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import os
 import re
 import tempfile
+import unicodedata
 from datetime import date, datetime
 from pathlib import Path, PurePosixPath
 
@@ -16,14 +18,22 @@ FACTS_WARNING = "\u4ee5\u4e0b\u5185\u5bb9\u6765\u81ea\u539f\u89c6\u9891\uff0c\u6
 _INVALID_FILENAME = re.compile(r'[<>:"/\\|?*]+')
 _SEPARATORS = re.compile(r'[-\s]+')
 _MONTH = re.compile(r"^\d{4}-\d{2}$")
+_CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]")
+_WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{number}" for number in range(1, 10)), *(f"LPT{number}" for number in range(1, 10))}
+_MAX_VIDEO_ID_LENGTH = 128
+_REPARSE_POINT = 0x400
 
 
 def safe_filename(generated_on: date, title: str, video_id: str) -> str:
     """Return a legal, bounded filename that remains stable for one video/day."""
-    suffix = f"-{video_id[-6:]}.md"
+    video_id = _validated_video_id(video_id)
+    digest = hashlib.sha256(video_id.encode("ascii")).hexdigest()[:10]
+    suffix = f"-{digest}-{video_id[-6:]}.md"
     prefix = generated_on.isoformat() + "-"
-    cleaned_title = _INVALID_FILENAME.sub("-", title)
+    cleaned_title = _INVALID_FILENAME.sub("-", _normalized_text(title))
     cleaned_title = _SEPARATORS.sub("-", cleaned_title).strip("-. ") or "untitled"
+    if cleaned_title.split(".", 1)[0].upper() in _WINDOWS_RESERVED:
+        cleaned_title = f"{cleaned_title}-note"
     available = 179 - len(prefix) - len(suffix)
     cleaned_title = cleaned_title[:available].rstrip(". ") or "untitled"
     return f"{prefix}{cleaned_title}{suffix}"
@@ -36,15 +46,16 @@ def render_note(
     ocr: list[OcrLine],
 ) -> str:
     """Render the complete, evidence-preserving Markdown card without metadata."""
+    video_id = _validated_video_id(video.video_id)
     card = KnowledgeCard.model_validate(card.model_dump())
     lines = [
-        f"# {video.title}",
+        f"# {_markdown_text(video.title)}",
         "",
-        f"[\u539f\u89c6\u9891]({video.url})",
+        f"[\u539f\u89c6\u9891](https://www.douyin.com/video/{video_id})",
         "",
         "## \u5185\u5bb9\u6982\u8ff0",
         "",
-        card.overview,
+        _markdown_text(card.overview),
         "",
         "## \u5173\u952e\u89c2\u70b9",
         "",
@@ -92,7 +103,7 @@ def publish_note(
     content = render_note(video, card, transcript, ocr)
     filename = safe_filename(generated_on, video.title, video.video_id)
     path = config.notes_root / generated_on.strftime("%Y-%m") / filename
-    _atomic_write(path, content)
+    _atomic_write(config.vault_root, path, content)
     relative_path = path.relative_to(config.vault_root).as_posix()
     return PublishedNote(path, relative_path, hashlib.sha256(content.encode("utf-8")).hexdigest())
 
@@ -104,25 +115,28 @@ def rebuild_index(
     for record in completed:
         if record.status is not VideoStatus.COMPLETED or record.note_path is None:
             continue
-        relative = _vault_relative_path(record.note_path)
-        month = relative.parent.name
-        if _MONTH.fullmatch(month):
-            groups.setdefault(month, []).append(record)
+        relative = _index_note_path(config, record.note_path)
+        if relative is not None:
+            groups.setdefault(relative.parent.name, []).append(record)
 
     lines = ["# \u6296\u97f3\u6536\u85cf\u7d22\u5f15", "", f"\u540c\u6b65\u65f6\u95f4\uff1a{synced_at.isoformat()}", ""]
     for month in sorted(groups, reverse=True):
         lines.extend([f"## {month}", ""])
         for record in sorted(
-            groups[month], key=lambda item: _vault_relative_path(item.note_path or "").name, reverse=True
+            groups[month], key=lambda item: _index_note_path(config, item.note_path or "").name if _index_note_path(config, item.note_path or "") else "", reverse=True
         ):
-            relative = _vault_relative_path(record.note_path or "")
-            lines.append(f"- [[{relative.as_posix()}|{record.title}]]")
+            relative = _index_note_path(config, record.note_path or "")
+            if relative is not None:
+                lines.append(f"- [[{_obsidian_link_value(relative.as_posix())}|{_obsidian_link_value(record.title)}]]")
         lines.append("")
-    _atomic_write(config.index_path, "\n".join(lines))
+    _atomic_write(config.vault_root, config.index_path, "\n".join(lines))
 
 
-def _atomic_write(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _atomic_write(vault_root: Path, path: Path, content: str) -> None:
+    vault_root.mkdir(parents=True, exist_ok=True)
+    vault = vault_root.resolve(strict=True)
+    _reject_reparse_point(vault_root)
+    _safe_vault_parent(vault, path)
     descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     temporary = Path(temporary_name)
     try:
@@ -130,6 +144,7 @@ def _atomic_write(path: Path, content: str) -> None:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
+        _safe_vault_parent(vault, path)
         os.replace(temporary, path)
     except BaseException:
         temporary.unlink(missing_ok=True)
@@ -149,21 +164,88 @@ def _vault_relative_path(value: str) -> PurePosixPath:
     return path
 
 
+def _index_note_path(config: AppConfig, value: str) -> PurePosixPath | None:
+    try:
+        path = _vault_relative_path(value)
+        prefix = PurePosixPath(config.notes_root.relative_to(config.vault_root).as_posix())
+    except ValueError:
+        return None
+    remainder = path.parts[len(prefix.parts) :]
+    if path.parts[: len(prefix.parts)] != prefix.parts or len(remainder) != 2:
+        return None
+    month, filename = remainder
+    if not _MONTH.fullmatch(month) or not filename.endswith(".md") or filename == ".md":
+        return None
+    return path
+
+
+def _safe_vault_parent(vault: Path, path: Path) -> None:
+    try:
+        relative = path.relative_to(vault)
+    except ValueError as error:
+        raise ValueError("write path must stay under vault") from error
+    current = vault
+    for component in relative.parent.parts:
+        current = current / component
+        if current.exists() or current.is_symlink():
+            _reject_reparse_point(current)
+        else:
+            current.mkdir()
+            _reject_reparse_point(current)
+    _reject_reparse_point(path)
+    resolved_parent = path.parent.resolve(strict=True)
+    if not resolved_parent.is_relative_to(vault):
+        raise ValueError("write path must stay under vault")
+
+
+def _reject_reparse_point(path: Path) -> None:
+    if not path.exists() and not path.is_symlink():
+        return
+    attributes = getattr(path.lstat(), "st_file_attributes", 0)
+    if path.is_symlink() or attributes & _REPARSE_POINT:
+        raise ValueError("vault write path contains a reparse point")
+
+
+def _validated_video_id(video_id: str) -> str:
+    if not video_id.isascii() or not video_id.isdigit() or len(video_id) > _MAX_VIDEO_ID_LENGTH:
+        raise ValueError("video_id must be a bounded string of digits")
+    return video_id
+
+
+def _normalized_text(value: str) -> str:
+    return re.sub(r"\s+", " ", _CONTROL_CHARACTERS.sub("", unicodedata.normalize("NFKC", value))).strip()
+
+
+def _markdown_text(value: str) -> str:
+    normalized = html.escape(_normalized_text(value), quote=False)
+    return re.sub(r"([\\`*_{}\[\]()<>#+\-.!|])", r"\\\1", normalized)
+
+
+def _obsidian_link_value(value: str) -> str:
+    return (
+        html.escape(_normalized_text(value), quote=False)
+        .replace("[", "&#91;")
+        .replace("]", "&#93;")
+        .replace("|", "&#124;")
+        .replace("#", "&#35;")
+    )
+
+
 def _bullets(items: object) -> list[str]:
     values = list(items)  # type: ignore[arg-type]
-    return [f"- {value}" for value in values] or ["- \u65e0"]
+    return [f"- {_markdown_text(str(value))}" for value in values] or ["- \u65e0"]
 
 
 def _transcript_lines(transcript: list[TranscriptSegment]) -> list[str]:
     return [
-        f"- {_uncertain(segment.uncertain)}[{_timestamp(segment.start)}-{_timestamp(segment.end)}] {segment.text}"
+        f"- {_uncertain(segment.uncertain)}[{_timestamp(segment.start)}-{_timestamp(segment.end)}] {_markdown_text(segment.text)}"
         for segment in transcript
     ] or ["- \u65e0"]
 
 
 def _ocr_lines(ocr: list[OcrLine]) -> list[str]:
     return [
-        f"- {_uncertain(line.uncertain)}[{_timestamp(line.timestamp)}][\u7f6e\u4fe1\u5ea6 {line.confidence:.2f}] {line.text}"
+        f"- {_uncertain(line.uncertain)}[{_timestamp(line.timestamp)}][\u7f6e\u4fe1\u5ea6 {line.confidence:.2f}] {_markdown_text(line.text)}"
         for line in ocr
     ] or ["- \u65e0"]
 
