@@ -5,6 +5,8 @@ import re
 import shutil
 import subprocess
 import time
+import asyncio
+from dataclasses import dataclass
 from uuid import uuid4
 from pathlib import Path
 from typing import Any
@@ -21,6 +23,12 @@ MEDIA_RESPONSE_WAIT_MS = 20_000
 FFMPEG_TIMEOUT_SECONDS = 300
 MAX_REDIRECT_HOPS = 3
 DOWNLOAD_TOTAL_TIMEOUT_SECONDS = 120.0
+
+
+@dataclass(frozen=True)
+class MediaSource:
+    url: str
+    headers: tuple[tuple[str, str], ...] = ()
 
 
 class UnsupportedContent(RuntimeError):
@@ -71,9 +79,19 @@ def _unsupported_body_text(body_text: str) -> bool:
     return any(indicator in body_text for indicator in indicators)
 
 
-def resolve_media_url(page: Any, video: DiscoveredVideo) -> str:
+def _safe_source_headers(headers: Any) -> tuple[tuple[str, str], ...]:
+    allowed = {"referer": "Referer", "user-agent": "User-Agent", "accept": "Accept"}
+    captured: dict[str, str] = {}
+    for name, value in getattr(headers, "items", lambda: [])():
+        normalized = str(name).lower()
+        if normalized in allowed:
+            captured[allowed[normalized]] = str(value)
+    return tuple((name, captured[name]) for name in ("Referer", "User-Agent", "Accept") if name in captured)
+
+
+def resolve_media_url(page: Any, video: DiscoveredVideo) -> MediaSource:
     """Capture the first playable HTTPS response while visiting one video page."""
-    candidates: list[str] = []
+    candidates: list[MediaSource] = []
 
     def capture(response: Any) -> None:
         url = str(getattr(response, "url", ""))
@@ -84,7 +102,7 @@ def resolve_media_url(page: Any, video: DiscoveredVideo) -> str:
             and url.startswith("https://")
             and is_video_response(url, _response_content_type(response))
         ):
-            candidates.append(url)
+            candidates.append(MediaSource(url, _safe_source_headers(getattr(response.request, "headers", {}))))
 
     page.on("response", capture)
     deadline = time.monotonic() + MEDIA_RESPONSE_WAIT_MS / 1_000
@@ -152,9 +170,13 @@ def _preflight_url(request_context: Any, url: str, deadline: float) -> str:
     for _ in range(MAX_REDIRECT_HOPS + 1):
         _check_deadline(deadline)
         try:
+            remaining_ms = min(
+                MEDIA_RESPONSE_WAIT_MS,
+                max(1, int((deadline - time.monotonic()) * 1_000)),
+            )
             response = request_context.head(
                 current_url,
-                timeout=MEDIA_RESPONSE_WAIT_MS,
+                timeout=remaining_ms,
                 max_redirects=0,
             )
         except Exception as error:
@@ -193,54 +215,81 @@ def _target_cookies(request_context: Any, url: str) -> httpx.Cookies:
     return cookies
 
 
+async def _download_media_async(
+    request_context: Any,
+    source: MediaSource,
+    target: Path,
+    deadline: float,
+    max_bytes: int,
+) -> Path:
+    current_url = _preflight_url(request_context, source.url, deadline)
+    try:
+        async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
+            async with httpx.AsyncClient(follow_redirects=False, timeout=20.0) as client:
+                for _ in range(MAX_REDIRECT_HOPS + 1):
+                    _check_deadline(deadline)
+                    cookies = _target_cookies(request_context, current_url)
+                    async with client.stream(
+                        "GET",
+                        current_url,
+                        headers=dict(source.headers),
+                        cookies=cookies,
+                    ) as response:
+                        status = _response_status(response)
+                        if 300 <= status < 400:
+                            _check_deadline(deadline)
+                            current_url = _redirect_target(current_url, response.headers)
+                            continue
+                        if not response.is_success:
+                            raise MediaUnavailable("media request returned a non-success status")
+                        declared_length = _content_length(response.headers)
+                        if declared_length is not None and declared_length > max_bytes:
+                            raise MediaTooLarge("declared media size exceeds the configured limit")
+                        bytes_written = 0
+                        with target.with_name(f"{target.name}.partial").open("xb") as handle:
+                            async for chunk in response.aiter_bytes():
+                                _check_deadline(deadline)
+                                bytes_written += len(chunk)
+                                if bytes_written > max_bytes:
+                                    raise MediaTooLarge("media size exceeds the configured limit")
+                                handle.write(chunk)
+                            handle.flush()
+                            os.fsync(handle.fileno())
+                    break
+                else:
+                    raise MediaUnavailable("media request exceeded redirect limit")
+    except TimeoutError as error:
+        raise MediaUnavailable("media download deadline exceeded") from error
+    return target
+
+
 def download_media(
     request_context: Any,
-    url: str,
+    url: str | MediaSource,
     target: Path,
     max_bytes: int = MAX_MEDIA_BYTES,
     *,
     total_timeout_seconds: float = DOWNLOAD_TOTAL_TIMEOUT_SECONDS,
 ) -> Path:
-    """Stream one media payload with cookies from the Playwright session."""
-    partial = Path(f"{target}.partial")
+    """Synchronously run a cancellable HTTPS-only media download."""
+    partial = target.with_name(f"{target.name}.partial")
     partial.unlink(missing_ok=True)
     if not 0 < max_bytes <= MAX_MEDIA_BYTES:
         raise ValueError(f"max_bytes must be between 1 and {MAX_MEDIA_BYTES}")
     if total_timeout_seconds <= 0:
         raise ValueError("total_timeout_seconds must be positive")
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    else:
+        raise RuntimeError("download_media cannot run inside an active event loop")
 
     target.parent.mkdir(parents=True, exist_ok=True)
+    source = url if isinstance(url, MediaSource) else MediaSource(url)
     deadline = time.monotonic() + total_timeout_seconds
     try:
-        current_url = _preflight_url(request_context, url, deadline)
-        cookies = _target_cookies(request_context, current_url)
-        with httpx.Client(cookies=cookies, follow_redirects=False, timeout=20.0) as client:
-            for _ in range(MAX_REDIRECT_HOPS + 1):
-                _check_deadline(deadline)
-                with client.stream("GET", current_url) as response:
-                    status = _response_status(response)
-                    if 300 <= status < 400:
-                        _check_deadline(deadline)
-                        current_url = _redirect_target(current_url, response.headers)
-                        continue
-                    if not response.is_success:
-                        raise MediaUnavailable("media request returned a non-success status")
-                    declared_length = _content_length(response.headers)
-                    if declared_length is not None and declared_length > max_bytes:
-                        raise MediaTooLarge("declared media size exceeds the configured limit")
-                    bytes_written = 0
-                    with partial.open("xb") as handle:
-                        for chunk in response.iter_bytes():
-                            _check_deadline(deadline)
-                            bytes_written += len(chunk)
-                            if bytes_written > max_bytes:
-                                raise MediaTooLarge("media size exceeds the configured limit")
-                            handle.write(chunk)
-                        handle.flush()
-                        os.fsync(handle.fileno())
-                break
-            else:
-                raise MediaUnavailable("media request exceeded redirect limit")
+        asyncio.run(_download_media_async(request_context, source, target, deadline, max_bytes))
         os.replace(partial, target)
     except Exception:
         partial.unlink(missing_ok=True)

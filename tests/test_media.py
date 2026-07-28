@@ -1,4 +1,5 @@
 from pathlib import Path
+import asyncio
 import os
 import subprocess
 
@@ -7,6 +8,7 @@ import pytest
 
 from douyin_obsidian.media import (
     MediaProcessingError,
+    MediaSource,
     MediaTooLarge,
     MediaUnavailable,
     NoAudioStream,
@@ -34,6 +36,56 @@ def test_ffmpeg_commands_are_bounded_and_noninteractive(tmp_path: Path) -> None:
     assert ["-ac", "1", "-ar", "16000"] == audio[audio.index("-ac") : audio.index("-ac") + 4]
     assert any("select='not(mod(t,5))'" in argument for argument in frames)
     assert "120" in frames
+
+
+def test_resolve_media_source_keeps_only_safe_request_headers() -> None:
+    from douyin_obsidian.models import DiscoveredVideo
+
+    class Response:
+        url = "https://cdn.example/play.mp4"
+        ok = True
+        headers = {"content-type": "video/mp4"}
+        request = type(
+            "Request",
+            (),
+            {
+                "resource_type": "media",
+                "headers": {
+                    "referer": "https://www.douyin.com/video/1",
+                    "USER-AGENT": "browser",
+                    "Accept": "video/*",
+                    "Cookie": "secret",
+                    "Authorization": "secret",
+                    "Host": "cdn.example",
+                    "Range": "bytes=0-",
+                },
+            },
+        )()
+
+    class Page:
+        def on(self, event: str, listener: object) -> None:
+            self.listener = listener
+
+        def remove_listener(self, event: str, listener: object) -> None:
+            return None
+
+        def goto(self, *args: object, **kwargs: object) -> None:
+            self.listener(Response())
+
+        def locator(self, selector: str):
+            return type("Body", (), {"inner_text": lambda self, **kwargs: ""})()
+
+        def wait_for_timeout(self, timeout: int) -> None:
+            raise AssertionError("source was captured")
+
+    source = resolve_media_url(Page(), DiscoveredVideo("1", "title", "https://www.douyin.com/video/1"))
+    assert isinstance(source, MediaSource)
+    assert source.url == "https://cdn.example/play.mp4"
+    assert dict(source.headers) == {
+        "Referer": "https://www.douyin.com/video/1",
+        "User-Agent": "browser",
+        "Accept": "video/*",
+    }
 
 
 def test_preflight_rejects_https_to_http_redirect_without_playwright_get(
@@ -83,25 +135,26 @@ def test_stream_rejects_https_to_http_redirect_and_scopes_cookies_to_target(
         is_success = False
         headers = {"location": "http://cdn.example/video.mp4"}
 
-        def __enter__(self):
+        async def __aenter__(self):
             return self
 
-        def __exit__(self, *args: object) -> None:
+        async def __aexit__(self, *args: object) -> None:
             return None
 
     class Client:
         def __init__(self, **kwargs: object) -> None:
             received.update(kwargs)
 
-        def __enter__(self):
+        async def __aenter__(self):
             return self
 
-        def __exit__(self, *args: object) -> None:
+        async def __aexit__(self, *args: object) -> None:
             return None
 
-        def stream(self, method: str, url: str) -> StreamResponse:
+        def stream(self, method: str, url: str, **kwargs: object) -> StreamResponse:
             assert method == "GET"
             assert url == "https://cdn.example/video.mp4"
+            received.update(kwargs)
             return StreamResponse()
 
     class Context:
@@ -117,7 +170,7 @@ def test_stream_rejects_https_to_http_redirect_and_scopes_cookies_to_target(
                 ]
             }
 
-    monkeypatch.setattr(media.httpx, "Client", Client)
+    monkeypatch.setattr(media.httpx, "AsyncClient", Client)
     with pytest.raises(MediaUnavailable):
         download_media(Context(), "https://cdn.example/video.mp4", tmp_path / "video.mp4")
     assert received["follow_redirects"] is False
@@ -130,9 +183,6 @@ def test_download_total_deadline_stops_endless_small_chunks(
 ) -> None:
     import douyin_obsidian.media as media
 
-    moments = iter([0.0, 0.0, 0.1, 1.1])
-    monkeypatch.setattr(media.time, "monotonic", lambda: next(moments))
-
     class HeadResponse:
         status = 200
         ok = True
@@ -143,27 +193,27 @@ def test_download_total_deadline_stops_endless_small_chunks(
         is_success = True
         headers: dict[str, str] = {}
 
-        def __enter__(self):
+        async def __aenter__(self):
             return self
 
-        def __exit__(self, *args: object) -> None:
+        async def __aexit__(self, *args: object) -> None:
             return None
 
-        def iter_bytes(self):
+        async def aiter_bytes(self):
+            await asyncio.sleep(0.05)
             yield b"a"
-            yield b"b"
 
     class Client:
         def __init__(self, **kwargs: object) -> None:
             pass
 
-        def __enter__(self):
+        async def __aenter__(self):
             return self
 
-        def __exit__(self, *args: object) -> None:
+        async def __aexit__(self, *args: object) -> None:
             return None
 
-        def stream(self, *args: object) -> StreamResponse:
+        def stream(self, *args: object, **kwargs: object) -> StreamResponse:
             return StreamResponse()
 
     class Context:
@@ -173,9 +223,88 @@ def test_download_total_deadline_stops_endless_small_chunks(
         def storage_state(self) -> dict[str, list[object]]:
             return {"cookies": []}
 
-    monkeypatch.setattr(media.httpx, "Client", Client)
+    monkeypatch.setattr(media.httpx, "AsyncClient", Client)
     with pytest.raises(MediaUnavailable, match="deadline"):
-        download_media(Context(), "https://cdn.example/video.mp4", tmp_path / "video.mp4", total_timeout_seconds=1)
+        download_media(Context(), "https://cdn.example/video.mp4", tmp_path / "video.mp4", total_timeout_seconds=0.01)
+
+
+def test_download_forwards_safe_source_headers_and_refreshes_cookies_after_https_redirect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import douyin_obsidian.media as media
+
+    calls: list[dict[str, object]] = []
+
+    class HeadResponse:
+        status = 200
+        ok = True
+        headers: dict[str, str] = {}
+
+    class Redirect:
+        status_code = 302
+        is_success = False
+        headers = {"location": "https://next.example/media.mp4"}
+
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args: object) -> None: return None
+
+    class Success:
+        status_code = 200
+        is_success = True
+        headers: dict[str, str] = {}
+
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args: object) -> None: return None
+        async def aiter_bytes(self): yield b"ok"
+
+    class Client:
+        def __init__(self, **kwargs: object) -> None: pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args: object) -> None: return None
+        def stream(self, method: str, url: str, **kwargs: object):
+            calls.append({"url": url, **kwargs})
+            return Redirect() if len(calls) == 1 else Success()
+
+    class Context:
+        def __init__(self) -> None: self.reads = 0
+        def head(self, url: str, **kwargs: object) -> HeadResponse: return HeadResponse()
+        def storage_state(self) -> dict[str, list[dict[str, object]]]:
+            self.reads += 1
+            return {"cookies": [
+                {"name": "origin", "value": "one", "domain": "origin.example", "path": "/"},
+                {"name": "next", "value": "two", "domain": "next.example", "path": "/"},
+            ]}
+
+    monkeypatch.setattr(media.httpx, "AsyncClient", Client)
+    source = MediaSource("https://origin.example/media.mp4", (("Referer", "https://www.douyin.com/video/1"),))
+    target = download_media(Context(), source, tmp_path / "video.mp4")
+    assert target.read_bytes() == b"ok"
+    assert calls[0]["headers"] == {"Referer": "https://www.douyin.com/video/1"}
+    assert calls[0]["cookies"].get("origin") == "one"
+    assert calls[0]["cookies"].get("next") is None
+    assert calls[1]["cookies"].get("next") == "two"
+    assert calls[1]["cookies"].get("origin") is None
+
+
+def test_preflight_uses_remaining_deadline_as_head_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import douyin_obsidian.media as media
+
+    times = iter([10.0, 10.0, 17.5])
+    monkeypatch.setattr(media.time, "monotonic", lambda: next(times, 17.5))
+    seen: list[int] = []
+
+    class Context:
+        def head(self, url: str, **kwargs: object):
+            seen.append(kwargs["timeout"])
+            return type("HeadResponse", (), {"status": 200, "ok": True, "headers": {}})()
+        def storage_state(self) -> dict[str, list[object]]: return {"cookies": []}
+
+    monkeypatch.setattr(media.httpx, "AsyncClient", lambda **kwargs: (_ for _ in ()).throw(TimeoutError()))
+    with pytest.raises(MediaUnavailable):
+        download_media(Context(), "https://cdn.example/video.mp4", tmp_path / "video.mp4", total_timeout_seconds=10)
+    assert seen == [2_500]
 
 
 def test_download_rejects_oversize_before_writing(tmp_path: Path) -> None:
@@ -183,20 +312,20 @@ def test_download_rejects_oversize_before_writing(tmp_path: Path) -> None:
         is_success = True
         headers = {"content-length": "101"}
 
-        def iter_bytes(self):
+        async def aiter_bytes(self):
             yield b"x" * 101
 
-        def __enter__(self):
+        async def __aenter__(self):
             return self
 
-        def __exit__(self, *args: object) -> None:
+        async def __aexit__(self, *args: object) -> None:
             return None
 
     class Client:
-        def __enter__(self):
+        async def __aenter__(self):
             return self
 
-        def __exit__(self, *args: object) -> None:
+        async def __aexit__(self, *args: object) -> None:
             return None
 
         def stream(self, *args: object, **kwargs: object) -> Response:
@@ -212,7 +341,7 @@ def test_download_rejects_oversize_before_writing(tmp_path: Path) -> None:
     import douyin_obsidian.media as media
 
     monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr(media.httpx, "Client", lambda **kwargs: Client())
+    monkeypatch.setattr(media.httpx, "AsyncClient", lambda **kwargs: Client())
 
     try:
         with pytest.raises(MediaTooLarge):
@@ -237,29 +366,30 @@ def test_download_streams_with_session_cookies_and_stops_at_actual_limit(
     class Response:
         is_success = True
 
-        def iter_bytes(self):
+        async def aiter_bytes(self):
             yield b"abc"
             yield b"def"
 
-        def __enter__(self):
+        async def __aenter__(self):
             return self
 
-        def __exit__(self, *args: object) -> None:
+        async def __aexit__(self, *args: object) -> None:
             return None
 
     class Client:
         def __init__(self, **kwargs: object) -> None:
             received.update(kwargs)
 
-        def __enter__(self):
+        async def __aenter__(self):
             return self
 
-        def __exit__(self, *args: object) -> None:
+        async def __aexit__(self, *args: object) -> None:
             return None
 
-        def stream(self, method: str, url: str):
+        def stream(self, method: str, url: str, **kwargs: object):
             assert method == "GET"
             assert url == "https://cdn/x.mp4"
+            received.update(kwargs)
             return Response()
 
     class Request:
@@ -270,7 +400,7 @@ def test_download_streams_with_session_cookies_and_stops_at_actual_limit(
             return {"cookies": [{"name": "session", "value": "secret", "domain": "cdn", "path": "/"}]}
 
     Response.headers = headers
-    monkeypatch.setattr(media.httpx, "Client", Client)
+    monkeypatch.setattr(media.httpx, "AsyncClient", Client)
     with pytest.raises(MediaTooLarge):
         download_media(Request(), "https://cdn/x.mp4", target, max_bytes=5)
     assert received["cookies"].get("session") == "secret"
@@ -309,13 +439,14 @@ def test_download_cleans_partial_for_status_timeout_and_write_errors(
             self.is_success = success
             self._chunks = chunks or []
 
-        def iter_bytes(self):
-            yield from self._chunks
+        async def aiter_bytes(self):
+            for chunk in self._chunks:
+                yield chunk
 
-        def __enter__(self):
+        async def __aenter__(self):
             return self
 
-        def __exit__(self, *args: object) -> None:
+        async def __aexit__(self, *args: object) -> None:
             return None
 
     class Client:
@@ -324,22 +455,22 @@ def test_download_cleans_partial_for_status_timeout_and_write_errors(
         def __init__(self, **kwargs: object) -> None:
             pass
 
-        def __enter__(self):
+        async def __aenter__(self):
             return self
 
-        def __exit__(self, *args: object) -> None:
+        async def __aexit__(self, *args: object) -> None:
             return None
 
-        def stream(self, *args: object) -> Response:
+        def stream(self, *args: object, **kwargs: object) -> Response:
             if isinstance(self.response, Exception):
                 raise self.response
             return self.response
 
-    monkeypatch.setattr(media.httpx, "Client", Client)
+    monkeypatch.setattr(media.httpx, "AsyncClient", Client)
     original_fsync = os.fsync
     for response, expected in (
         (Response(False), MediaUnavailable),
-        (TimeoutError("network timeout"), TimeoutError),
+        (TimeoutError("network timeout"), MediaUnavailable),
         (Response(True, [b"ok"]), OSError),
     ):
         target = tmp_path / f"{expected.__name__}.mp4"
@@ -390,7 +521,7 @@ def test_resolve_media_url_uses_only_successful_media_responses() -> None:
         def wait_for_timeout(self, timeout: int) -> None:
             raise AssertionError("a playable response was already captured")
 
-    assert resolve_media_url(Page(), DiscoveredVideo("1", "title", "https://www.douyin.com/video/1")) == "https://cdn/play.mp4"
+    assert resolve_media_url(Page(), DiscoveredVideo("1", "title", "https://www.douyin.com/video/1")).url == "https://cdn/play.mp4"
 
 
 def test_extract_audio_reports_no_audio_as_a_skip_and_removes_partial_output(
