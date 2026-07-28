@@ -135,8 +135,7 @@ class OllamaSummarizer:
             json={
                 "model": "qwen3:4b-instruct",
                 "stream": False,
-                "temperature": 0,
-                "seed": 7,
+                "options": {"temperature": 0, "seed": 7},
                 "format": KnowledgeCard.model_json_schema(),
                 "messages": messages,
             },

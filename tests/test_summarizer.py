@@ -56,8 +56,9 @@ def test_summarize_sends_deterministic_structured_request_without_proxy(monkeypa
     body = json.loads(requests[0].content)
     assert body["model"] == "qwen3:4b-instruct"
     assert body["stream"] is False
-    assert body["temperature"] == 0
-    assert body["seed"] == 7
+    assert body["options"] == {"temperature": 0, "seed": 7}
+    assert "temperature" not in body
+    assert "seed" not in body
     assert body["format"]["type"] == "object"
     assert "tools" not in body and not any("web" in key.lower() for key in body)
 
