@@ -3,11 +3,16 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
 from douyin_obsidian.browser import require_logged_in
 from douyin_obsidian.models import DiscoveredVideo
 
 
 VIDEO_RE = re.compile(r"https?://(?:www\.)?douyin\.com/video/(\d+)(?=$|[/?#])")
+VIDEO_ANCHOR_SELECTOR = "a[href*='/video/']"
+INITIAL_RENDER_TIMEOUT_MS = 3_000
+SCROLL_GROWTH_TIMEOUT_MS = 1_000
 
 
 def extract_video_id(url: str) -> str | None:
@@ -39,17 +44,41 @@ def parse_anchor_rows(rows: list[dict[str, str]]) -> list[DiscoveredVideo]:
     return videos
 
 
+def _wait_for_initial_anchors(anchors: Any) -> None:
+    """Allow the collection's client-side renderer to attach its first cards."""
+    try:
+        anchors.first.wait_for(state="attached", timeout=INITIAL_RENDER_TIMEOUT_MS)
+    except PlaywrightTimeoutError:
+        # A genuinely empty collection remains a valid, non-error result.
+        return
+
+
+def _wait_for_anchor_growth(page: Any, previous_count: int) -> None:
+    """Give an infinite-scroll render one bounded chance to add anchors."""
+    try:
+        page.wait_for_function(
+            """previousCount => document.querySelectorAll(\"a[href*='/video/']\").length > previousCount""",
+            arg=previous_count,
+            timeout=SCROLL_GROWTH_TIMEOUT_MS,
+        )
+    except PlaywrightTimeoutError:
+        # No growth is normal at the end of a collection.
+        return
+
+
 def collect_recent(page: Any, collection_url: str, limit: int) -> list[DiscoveredVideo]:
     page.goto(collection_url, wait_until="domcontentloaded")
     require_logged_in(page)
     if limit <= 0:
         return []
 
+    anchors = page.locator(VIDEO_ANCHOR_SELECTOR)
+    _wait_for_initial_anchors(anchors)
     collected: list[DiscoveredVideo] = []
     seen_ids: set[str] = set()
     scrolls_without_new_items = 0
     while len(collected) < limit and scrolls_without_new_items < 3:
-        rows = page.locator("a[href*='/video/']").evaluate_all(
+        rows = anchors.evaluate_all(
             """anchors => anchors.map(anchor => ({
                 href: anchor.href,
                 text: anchor.innerText,
@@ -72,5 +101,6 @@ def collect_recent(page: Any, collection_url: str, limit: int) -> list[Discovere
         if scrolls_without_new_items == 3:
             break
         page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+        _wait_for_anchor_growth(page, len(rows))
 
     return collected
