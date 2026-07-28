@@ -1,4 +1,6 @@
 from pathlib import Path
+from types import SimpleNamespace
+import sys
 
 import pytest
 
@@ -59,3 +61,24 @@ def test_transcribe_rejects_a_completely_empty_transcript(tmp_path: Path) -> Non
 
     with pytest.raises(EmptyTranscript):
         transcriber.transcribe(tmp_path / "audio.wav")
+
+
+def test_default_model_constructor_is_local_files_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    received: dict[str, object] = {}
+
+    class ConstructorModel:
+        def __init__(self, name: str, **kwargs: object) -> None:
+            received["name"] = name
+            received.update(kwargs)
+
+    monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=ConstructorModel))
+
+    LocalTranscriber(tmp_path / "models")._get_model()
+
+    assert received == {
+        "name": "small",
+        "device": "cpu",
+        "compute_type": "int8",
+        "download_root": str(tmp_path / "models" / "whisper"),
+        "local_files_only": True,
+    }

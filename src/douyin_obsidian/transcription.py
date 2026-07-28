@@ -39,6 +39,7 @@ class LocalTranscriber:
                     device="cpu",
                     compute_type="int8",
                     download_root=str(self._models_dir / "whisper"),
+                    local_files_only=True,
                 )
         return self._model
 
