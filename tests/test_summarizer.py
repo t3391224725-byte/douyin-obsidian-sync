@@ -76,7 +76,10 @@ def test_summarizer_constructs_client_with_safe_network_options(monkeypatch: pyt
     assert received["follow_redirects"] is False
     timeout = received["timeout"]
     assert isinstance(timeout, httpx.Timeout)
-    assert all(getattr(timeout, name) is not None for name in ("connect", "read", "write", "pool"))
+    assert timeout.connect == 2.0
+    assert timeout.read == 300.0
+    assert timeout.write == 30.0
+    assert timeout.pool == 2.0
 
 
 @pytest.mark.parametrize(
