@@ -44,7 +44,8 @@ def test_summarizer_serializes_deterministic_evidence_ids() -> None:
     ]
     ocr = [OcrLine(timestamp=3.0, text="画面原文", confidence=0.92, uncertain=False)]
 
-    payload = OllamaSummarizer._serialize_input("标题", transcript, ocr)
+    catalog = OllamaSummarizer._build_evidence_catalog(transcript, ocr)
+    payload = OllamaSummarizer._serialize_input("标题", catalog)
 
     assert '"evidence_id":0' in payload
     assert '"evidence_id":1' in payload
@@ -90,7 +91,7 @@ def _build_evidence_catalog(
     return entries
 ```
 
-Change `_serialize_input` to accept the catalog or build it once in `summarize`, and include `evidence_id` on every serialized source record. Do not duplicate blank source records.
+Change `_serialize_input` to accept the already-built catalog. Build the catalog exactly once in `summarize`, then pass that same catalog to both input serialization and draft-to-card mapping. Include `evidence_id` on every serialized source record and do not duplicate blank source records.
 
 - [ ] **Step 4: Run the catalog test and existing injection-boundary tests**
 
