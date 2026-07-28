@@ -41,6 +41,24 @@ class FakeBodyLocator:
         return "我的收藏"
 
 
+class FakeFavoritesTab:
+    def __init__(self, page: "FakeCollectionPage") -> None:
+        self.page = page
+
+    def click(self) -> None:
+        self.page.favorites_active = True
+
+
+class FakeScrollContainer:
+    def __init__(self, page: "FakeCollectionPage") -> None:
+        self.page = page
+
+    def evaluate(self, script: str) -> None:
+        assert "scrollTop" in script
+        assert "scrollHeight" in script
+        self.page.scrolls += 1
+
+
 class FakeAnchorLocator:
     def __init__(self, pages: list[list[dict[str, str]]], page: "FakeCollectionPage") -> None:
         self.pages = pages
@@ -64,21 +82,37 @@ class FakeCollectionPage:
         self.pages = pages
         self.goto_calls: list[tuple[str, str]] = []
         self.scrolls = 0
+        self.favorites_active = False
+        self.tab_calls: list[tuple[str, str, bool]] = []
+        self.body_lookups = 0
 
     def goto(self, url: str, *, wait_until: str) -> None:
         self.goto_calls.append((url, wait_until))
 
     def locator(self, selector: str) -> FakeBodyLocator | FakeAnchorLocator:
         if selector == "body":
+            self.body_lookups += 1
             return FakeBodyLocator()
+        if selector == ".route-scroll-container":
+            return FakeScrollContainer(self)
         assert selector == "a[href*='/video/']"
         return FakeAnchorLocator(self.pages, self)
+
+    def get_by_role(self, role: str, *, name: str, exact: bool) -> FakeFavoritesTab:
+        self.tab_calls.append((role, name, exact))
+        assert (role, name, exact) == ("tab", "收藏", True)
+        return FakeFavoritesTab(self)
 
     def evaluate(self, script: str) -> None:
         assert script == "window.scrollTo(0, document.body.scrollHeight)"
         self.scrolls += 1
 
-    def wait_for_function(self, expression: str, arg: int, *, timeout: int) -> None:
+    def wait_for_function(self, expression: str, arg: int | None = None, *, timeout: int) -> None:
+        if "aria-selected" in expression:
+            assert self.favorites_active
+            assert arg is None
+            assert timeout == 3_000
+            return
         assert "querySelectorAll" in expression
         assert isinstance(arg, int)
         assert timeout == 1_000
@@ -99,8 +133,8 @@ class DelayedCollectionPage(FakeCollectionPage):
         self.rendered = False
 
     def locator(self, selector: str) -> FakeBodyLocator | FakeAnchorLocator:
-        if selector == "body":
-            return FakeBodyLocator()
+        if selector in ("body", ".route-scroll-container"):
+            return super().locator(selector)
         assert selector == "a[href*='/video/']"
         return DelayedAnchorLocator(self.pages, self)
 
@@ -118,14 +152,15 @@ class DelayedGrowthCollectionPage(FakeCollectionPage):
         self.growth_rendered = False
 
     def locator(self, selector: str) -> FakeBodyLocator | FakeAnchorLocator:
-        if selector == "body":
-            return FakeBodyLocator()
+        if selector in ("body", ".route-scroll-container"):
+            return super().locator(selector)
         assert selector == "a[href*='/video/']"
         return DelayedGrowthAnchorLocator(self.pages, self)
 
-    def wait_for_function(self, expression: str, arg: int, *, timeout: int) -> None:
+    def wait_for_function(self, expression: str, arg: int | None = None, *, timeout: int) -> None:
         super().wait_for_function(expression, arg, timeout=timeout)
-        self.growth_rendered = True
+        if "querySelectorAll" in expression:
+            self.growth_rendered = True
 
 
 def test_collect_recent_reads_normal_videos_in_order_and_stops_at_limit() -> None:
@@ -180,4 +215,24 @@ def test_collect_recent_waits_for_anchor_growth_after_scrolling() -> None:
 
     items = collect_recent(page, page.url, limit=2)
 
+    assert [item.video_id for item in items] == ["2", "1"]
+
+
+def test_collect_recent_activates_favorites_rechecks_login_and_scrolls_its_container() -> None:
+    page = FakeCollectionPage(
+        [
+            [{"href": "https://www.douyin.com/video/2", "text": "favorite", "aria": ""}],
+            [
+                {"href": "https://www.douyin.com/video/2", "text": "favorite", "aria": ""},
+                {"href": "https://www.douyin.com/note/9", "text": "image", "aria": ""},
+                {"href": "https://www.douyin.com/video/1", "text": "next", "aria": ""},
+            ],
+        ]
+    )
+
+    items = collect_recent(page, page.url, limit=2)
+
+    assert page.tab_calls == [("tab", "收藏", True)]
+    assert page.body_lookups == 2
+    assert page.scrolls == 1
     assert [item.video_id for item in items] == ["2", "1"]

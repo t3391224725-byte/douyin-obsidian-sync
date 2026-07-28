@@ -11,8 +11,11 @@ from douyin_obsidian.models import DiscoveredVideo
 
 VIDEO_RE = re.compile(r"https?://(?:www\.)?douyin\.com/video/(\d+)(?=$|[/?#])")
 VIDEO_ANCHOR_SELECTOR = "a[href*='/video/']"
+FAVORITES_TAB_NAME = "收藏"
+SCROLL_CONTAINER_SELECTOR = ".route-scroll-container"
 INITIAL_RENDER_TIMEOUT_MS = 3_000
 SCROLL_GROWTH_TIMEOUT_MS = 1_000
+TAB_ACTIVE_TIMEOUT_MS = 3_000
 
 
 def extract_video_id(url: str) -> str | None:
@@ -66,12 +69,32 @@ def _wait_for_anchor_growth(page: Any, previous_count: int) -> None:
         return
 
 
+def _select_favorites_tab(page: Any) -> None:
+    """Switch from the default works tab and verify that Favorites is active."""
+    page.get_by_role("tab", name=FAVORITES_TAB_NAME, exact=True).click()
+    page.wait_for_function(
+        """() => Array.from(document.querySelectorAll('[role="tab"]')).some(
+            tab => tab.getAttribute('aria-selected') === 'true'
+                && tab.textContent?.trim() === '收藏'
+        )""",
+        timeout=TAB_ACTIVE_TIMEOUT_MS,
+    )
+
+
+def _scroll_collection(page: Any) -> None:
+    page.locator(SCROLL_CONTAINER_SELECTOR).evaluate(
+        "container => { container.scrollTop = container.scrollHeight; }"
+    )
+
+
 def collect_recent(page: Any, collection_url: str, limit: int) -> list[DiscoveredVideo]:
     page.goto(collection_url, wait_until="domcontentloaded")
     require_logged_in(page)
     if limit <= 0:
         return []
 
+    _select_favorites_tab(page)
+    require_logged_in(page)
     anchors = page.locator(VIDEO_ANCHOR_SELECTOR)
     _wait_for_initial_anchors(anchors)
     collected: list[DiscoveredVideo] = []
@@ -100,7 +123,7 @@ def collect_recent(page: Any, collection_url: str, limit: int) -> list[Discovere
         scrolls_without_new_items = 0 if new_items else scrolls_without_new_items + 1
         if scrolls_without_new_items == 3:
             break
-        page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+        _scroll_collection(page)
         _wait_for_anchor_growth(page, len(rows))
 
     return collected
