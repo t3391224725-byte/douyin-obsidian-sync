@@ -12,3 +12,10 @@ def test_log_file_redacts_secret_values(tmp_path):
     assert "abc" not in text
     assert "secret" not in text
     assert "xyz" not in text
+
+
+def test_logs_redact_urls_and_local_paths(tmp_path):
+    logger = configure_logging(tmp_path, retention_days=2)
+    logger.warning("https://example.test/media?q=secret C:\\Users\\secret\\file \\server\\share\\x file:///C:/private")
+    text = (tmp_path / "sync.log").read_text(encoding="utf-8")
+    assert "example.test" not in text and "C:\\Users" not in text and "server\\share" not in text

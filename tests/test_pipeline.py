@@ -44,7 +44,7 @@ def service_bundle(state, events, *, fail=None):
         if fail == "media": raise UnsupportedContent("image")
         return directory / "audio.wav", [directory / "frame.jpg"]
     def transcribe(audio): events.append("transcribe");
-    def ocr(frames): events.append("ocr"); return []
+    def ocr(frames, interval_seconds): events.append("ocr"); return []
     def summarize(title, transcript, lines):
         events.append("summarize")
         if fail == "summarize": raise RuntimeError("no model")
@@ -107,3 +107,60 @@ def test_lock_contention_returns_already_running(tmp_path, monkeypatch):
         def acquire(self): raise portalocker.exceptions.LockException()
     monkeypatch.setattr("douyin_obsidian.pipeline.portalocker.Lock", lambda *args, **kwargs: Locked())
     assert run_once(settings, service_bundle(state, events)).already_running
+
+
+def test_ocr_receives_configured_frame_interval(tmp_path):
+    settings = config(tmp_path); state = State(); events = []
+    services = service_bundle(state, events)
+    class Ocr:
+        def extract(self, frames, interval_seconds):
+            assert interval_seconds == settings.frame_interval_seconds
+            events.append("ocr")
+            return []
+    services = Services(services.state, services.browser_factory, services.collector, services.media, services.transcriber, Ocr(), services.summarizer, services.publisher)
+    assert process_one(settings, services, Session(), record()).status is VideoStatus.COMPLETED
+
+
+def test_real_adapter_ocr_signature_receives_interval(tmp_path, monkeypatch):
+    import douyin_obsidian.pipeline as pipeline
+    settings = config(tmp_path); state = State(); events = []
+    class Ocr:
+        def extract(self, frames, interval_seconds):
+            assert interval_seconds == settings.frame_interval_seconds
+            return []
+    class Transcriber:
+        def transcribe(self, audio): return []
+    class Summarizer:
+        def summarize(self, title, transcript, lines): return object()
+    monkeypatch.setattr(pipeline, "LocalOcr", lambda _: Ocr())
+    monkeypatch.setattr(pipeline, "LocalTranscriber", lambda _: Transcriber())
+    monkeypatch.setattr(pipeline, "OllamaSummarizer", lambda _: Summarizer())
+    services = pipeline._real_services(settings)
+    services = Services(state, services.browser_factory, services.collector, service_bundle(state, events).media, services.transcriber, services.ocr, services.summarizer, service_bundle(state, events).publisher)
+    assert process_one(settings, services, Session(), record()).status is VideoStatus.COMPLETED
+
+
+def test_existing_published_note_reconciles_without_media_after_crash(tmp_path):
+    from datetime import date
+    from douyin_obsidian.publisher import publish_note
+    from douyin_obsidian.summarizer import GroundedPoint, KnowledgeCard, SOURCE_WARNING
+    from douyin_obsidian.models import TranscriptSegment
+    settings = config(tmp_path); state = State(); events = []
+    card = KnowledgeCard(overview="overview", key_points=[GroundedPoint(text="视频作者认为材料重要", evidence="材料重要")], facts=[], actions=["行动"], concepts=[], source_warning=SOURCE_WARNING)
+    original = record("123")
+    publish_note(settings, original, card, [TranscriptSegment(0, 1, "材料重要", False)], [], date(2026, 7, 28))
+    changed = VideoRecord("123", "renamed", original.url, original.first_seen, 0, original.status, 0, None, None, None)
+    services = service_bundle(state, events)
+    from douyin_obsidian.publisher import find_published_note
+    services.publisher.find_published = lambda item: find_published_note(settings, item)
+    result = process_one(settings, services, Session(), changed)
+    assert result.status is VideoStatus.COMPLETED
+    assert events == []
+    assert len(list(settings.notes_root.rglob("*.md"))) == 1
+
+
+@__import__("pytest").mark.parametrize("discovery_limit,process_limit", [(0, 1), (101, 1), (1, -1), (1, 21)])
+def test_run_once_rejects_limits_outside_contract(tmp_path, discovery_limit, process_limit):
+    import pytest
+    with pytest.raises(ValueError):
+        run_once(config(tmp_path), service_bundle(State(), []), discovery_limit=discovery_limit, process_limit=process_limit)

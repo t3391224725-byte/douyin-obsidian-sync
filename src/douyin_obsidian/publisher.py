@@ -39,6 +39,40 @@ def safe_filename(generated_on: date, title: str, video_id: str) -> str:
     return f"{prefix}{cleaned_title}{suffix}"
 
 
+def find_published_note(config: AppConfig, video: VideoRecord) -> PublishedNote | None:
+    """Find the one valid atomically-published note for a full video id.
+
+    The digest in ``safe_filename`` makes this safe even where the visible six-digit
+    suffix collides.  A malformed or ambiguous match is never reconciled silently.
+    """
+    video_id = _validated_video_id(video.video_id)
+    digest = hashlib.sha256(video_id.encode("ascii")).hexdigest()[:10]
+    suffix = f"-{digest}-{video_id[-6:]}.md"
+    root = config.notes_root
+    if not root.exists() or root.is_symlink():
+        return None
+    resolved_root = root.resolve(strict=True)
+    matches: list[Path] = []
+    for path in root.rglob(f"*{suffix}"):
+        if not path.is_file() or path.is_symlink():
+            continue
+        try:
+            resolved = path.resolve(strict=True)
+            relative = resolved.relative_to(resolved_root)
+        except ValueError:
+            continue
+        if len(relative.parts) == 2 and _MONTH.fullmatch(relative.parts[0]) and resolved.name.endswith(suffix):
+            matches.append(resolved)
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise ValueError("multiple published notes match one video id")
+    path = matches[0]
+    relative_path = path.relative_to(config.vault_root.resolve(strict=True)).as_posix()
+    content_hash = hashlib.sha256(path.read_bytes()).hexdigest()
+    return PublishedNote(path=path, relative_path=relative_path, content_hash=content_hash)
+
+
 def render_note(
     video: VideoRecord,
     card: KnowledgeCard,
@@ -213,7 +247,9 @@ def _validated_video_id(video_id: str) -> str:
 
 
 def _normalized_text(value: str) -> str:
-    return re.sub(r"\s+", " ", _CONTROL_CHARACTERS.sub("", unicodedata.normalize("NFKC", value))).strip()
+    normalized = unicodedata.normalize("NFKC", value)
+    normalized = "".join(character for character in normalized if unicodedata.category(character) not in {"Cc", "Cf"})
+    return re.sub(r"\s+", " ", _CONTROL_CHARACTERS.sub("", normalized)).strip()
 
 
 def _markdown_text(value: str) -> str:

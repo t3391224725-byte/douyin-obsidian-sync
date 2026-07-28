@@ -10,3 +10,13 @@ Verification performed:
 - `git diff --check` — passed after staging.
 
 No live Douyin page, model download, or vault operation was used by the test suite.
+
+## Blocking fixes
+
+Added crash-safe note reconciliation through the full-ID filename digest; serial OCR now receives the configured frame interval. Logging redacts secrets, URLs, and local paths, while CLI/API limits and error contracts are enforced. Runtime validation now checks FFmpeg resolution and launches Chrome only to `about:blank`.
+
+Verification after fixes:
+
+- Focused logging, pipeline, CLI, and publisher tests: 27 passed, 1 skipped.
+- Full suite: 121 passed, 1 skipped.
+- CLI help and pure-import smokes: passed.

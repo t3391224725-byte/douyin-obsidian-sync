@@ -11,12 +11,16 @@ from pathlib import Path
 _SECRET = re.compile(
     r"(?i)\b(cookie|authorization|token|sessionid|sid_guard)\b\s*[:=]\s*(?:Bearer\s+)?([^\s;,]+)"
 )
+_URL = re.compile(r"(?i)\b(?:https?|file)://[^\s]+")
+_WINDOWS_PATH = re.compile(r"(?i)(?:[a-z]:\\|\\+)[^\s,;]+")
 
 
 class _RedactFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         message = record.getMessage()
-        record.msg = _SECRET.sub(lambda match: f"{match.group(1)}=[REDACTED]", message)
+        redacted = _SECRET.sub(lambda match: f"{match.group(1)}=[REDACTED]", message)
+        redacted = _URL.sub("[REDACTED_URL]", redacted)
+        record.msg = _WINDOWS_PATH.sub("[REDACTED_PATH]", redacted)
         record.args = ()
         return True
 

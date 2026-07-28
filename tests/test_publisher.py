@@ -13,6 +13,7 @@ from douyin_obsidian.publisher import (
     FACTS_WARNING,
     rebuild_index,
     publish_note,
+    find_published_note,
     render_note,
     safe_filename,
 )
@@ -87,6 +88,18 @@ def test_safe_filename_distinguishes_full_ids_and_rejects_malformed_or_huge_ids(
     for invalid in ("", "123abc", "1" * 1000):
         with pytest.raises(ValueError):
             safe_filename(date(2026, 7, 28), "title", invalid)
+
+
+def test_safe_filename_removes_control_and_format_characters() -> None:
+    name = safe_filename(date(2026, 7, 28), "visible\u202e\x85\u200ftext", "123456789")
+    assert "\u202e" not in name and "\x85" not in name and "\u200f" not in name
+
+
+def test_find_published_note_uses_full_id_digest_and_validates_layout(tmp_path: Path) -> None:
+    config = config_for(tmp_path / "vault")
+    note = publish_note(config, video(), card(), transcript(), ocr(), date(2026, 7, 28))
+    found = find_published_note(config, replace(video(title="renamed"), status=VideoStatus.PROCESSING))
+    assert found == note
 
 
 def test_render_note_has_only_required_content_in_required_order() -> None:

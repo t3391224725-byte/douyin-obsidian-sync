@@ -14,9 +14,10 @@ from douyin_obsidian.browser import BrowserSession
 from douyin_obsidian.collector import collect_recent
 from douyin_obsidian.config import AppConfig
 from douyin_obsidian.media import UnsupportedContent, download_media, extract_audio, extract_frames, resolve_media_url
+from douyin_obsidian.logging_utils import configure_logging
 from douyin_obsidian.models import ProcessResult, RunSummary, VideoRecord, VideoStatus
 from douyin_obsidian.ocr import LocalOcr
-from douyin_obsidian.publisher import publish_note, rebuild_index
+from douyin_obsidian.publisher import find_published_note, publish_note, rebuild_index
 from douyin_obsidian.state import StateStore
 from douyin_obsidian.summarizer import OllamaSummarizer
 from douyin_obsidian.transcription import LocalTranscriber
@@ -50,26 +51,40 @@ def _cleanup_temp(temp_root: Path, target: Path) -> None:
 def process_one(config: AppConfig, services: Services, session: Any, record: VideoRecord) -> ProcessResult:
     """Process one claimed row, recording terminal/ retryable state and always cleaning media."""
     target = config.temp_dir / record.video_id
+    logger = __import__("logging").getLogger("douyin_obsidian")
     try:
+        existing = _invoke_optional(services.publisher, "find_published", record)
+        if existing is not None:
+            services.state.mark_completed(record.video_id, existing.relative_path, existing.content_hash)
+            logger.info("stage=reconcile video=%s status=completed", record.video_id[-6:])
+            return ProcessResult(record.video_id, VideoStatus.COMPLETED, existing, None)
         if target.parent.resolve() != config.temp_dir.resolve():
             raise ValueError("video_id must not escape the temporary root")
         target.mkdir(parents=True, exist_ok=False)
         audio, frames = _invoke(services.media, "prepare", session, record, target)
         transcript = _invoke(services.transcriber, "transcribe", audio)
-        lines = _invoke(services.ocr, "extract", frames)
+        lines = _invoke(services.ocr, "extract", frames, config.frame_interval_seconds)
         card = _invoke(services.summarizer, "summarize", record.title, transcript, lines)
         note = _invoke(services.publisher, "publish", record, card, transcript, lines)
         services.state.mark_completed(record.video_id, note.relative_path, note.content_hash)
+        logger.info("stage=publish video=%s status=completed", record.video_id[-6:])
         return ProcessResult(record.video_id, VideoStatus.COMPLETED, note, None)
     except UnsupportedContent as error:
         services.state.mark_skipped(record.video_id, str(error))
+        logger.info("stage=process video=%s status=skipped", record.video_id[-6:])
         return ProcessResult(record.video_id, VideoStatus.SKIPPED, None, str(error))
     except Exception as error:
         status = services.state.mark_failure(record.video_id, str(error), config.max_attempts)
+        logger.info("stage=process video=%s status=failed", record.video_id[-6:])
         return ProcessResult(record.video_id, status or VideoStatus.PENDING, None, str(error))
     finally:
         if target.exists():
             _cleanup_temp(config.temp_dir, target)
+
+
+def _invoke_optional(service: Any, name: str, *args: Any) -> Any:
+    method = getattr(service, name, None)
+    return method(*args) if callable(method) else None
 
 
 def _real_services(config: AppConfig) -> Services:
@@ -91,7 +106,13 @@ def _real_services(config: AppConfig) -> Services:
         return publish_note(config, record, card, transcript, lines, date.today())
 
     class Publisher:
-        publish = staticmethod(publish)
+        @staticmethod
+        def publish(record: VideoRecord, card: Any, transcript: Any, lines: Any) -> Any:
+            return publish_note(config, record, card, transcript, lines, date.today())
+
+        @staticmethod
+        def find_published(record: VideoRecord) -> Any:
+            return find_published_note(config, record)
         @staticmethod
         def rebuild_index(completed: Any) -> None:
             rebuild_index(config, completed, datetime.now(timezone.utc))
@@ -100,7 +121,14 @@ def _real_services(config: AppConfig) -> Services:
 
 
 def run_once(config: AppConfig, services: Services | None = None, discovery_limit: int | None = None, process_limit: int | None = None) -> RunSummary:
+    discovered_limit = discovery_limit if discovery_limit is not None else config.initial_limit
+    claimed_limit = process_limit if process_limit is not None else config.process_limit
+    if not 1 <= discovered_limit <= 100:
+        raise ValueError("discovery_limit must be between 1 and 100")
+    if not 0 <= claimed_limit <= 20:
+        raise ValueError("process_limit must be between 0 and 20")
     config.ensure_directories()
+    logger = configure_logging(config.logs_dir, config.log_retention_days)
     services = services or _real_services(config)
     lock = portalocker.Lock(str(config.runtime_root / "run.lock"), mode="a", timeout=0)
     try:
@@ -112,12 +140,14 @@ def run_once(config: AppConfig, services: Services | None = None, discovery_limi
         services.state.initialize()
         services.state.recover_interrupted()
         session = services.browser_factory(config)
-        discovered = _invoke(services.collector, "collect", session, discovery_limit if discovery_limit is not None else config.initial_limit)
+        logger.info("stage=discover status=started")
+        discovered = _invoke(services.collector, "collect", session, discovered_limit)
         discovered = list(discovered)
         new_ids = services.state.upsert_discovered(discovered)
-        records = services.state.claim_batch(new_ids, process_limit if process_limit is not None else config.process_limit, config.max_attempts)
+        records = services.state.claim_batch(new_ids, claimed_limit, config.max_attempts)
         results = [process_one(config, services, session, record) for record in records]
         _invoke(services.publisher, "rebuild_index", services.state.completed_notes())
+        logger.info("stage=index status=completed")
         return RunSummary(
             discovered=len(discovered), newly_registered=len(new_ids), claimed=len(records),
             completed=sum(item.status is VideoStatus.COMPLETED for item in results),
