@@ -1,3 +1,6 @@
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+import pytest
+
 from douyin_obsidian.collector import collect_recent, extract_video_id, parse_anchor_rows
 
 
@@ -46,6 +49,7 @@ class FakeFavoritesTab:
         self.page = page
 
     def click(self) -> None:
+        self.page.tab_clicks += 1
         self.page.favorites_active = True
 
 
@@ -84,6 +88,7 @@ class FakeCollectionPage:
         self.scrolls = 0
         self.favorites_active = False
         self.tab_calls: list[tuple[str, str, bool]] = []
+        self.tab_clicks = 0
         self.body_lookups = 0
 
     def goto(self, url: str, *, wait_until: str) -> None:
@@ -163,6 +168,26 @@ class DelayedGrowthCollectionPage(FakeCollectionPage):
             self.growth_rendered = True
 
 
+class RetryFavoritesCollectionPage(FakeCollectionPage):
+    def __init__(self, pages: list[list[dict[str, str]]]) -> None:
+        super().__init__(pages)
+        self.activation_waits = 0
+
+    def wait_for_function(self, expression: str, arg: int | None = None, *, timeout: int) -> None:
+        if "aria-selected" in expression:
+            self.activation_waits += 1
+            if self.activation_waits == 1:
+                raise PlaywrightTimeoutError("first click did not activate favorites")
+        super().wait_for_function(expression, arg, timeout=timeout)
+
+
+class NeverActivatesFavoritesCollectionPage(FakeCollectionPage):
+    def wait_for_function(self, expression: str, arg: int | None = None, *, timeout: int) -> None:
+        if "aria-selected" in expression:
+            raise PlaywrightTimeoutError("favorites did not activate")
+        super().wait_for_function(expression, arg, timeout=timeout)
+
+
 def test_collect_recent_reads_normal_videos_in_order_and_stops_at_limit() -> None:
     page = FakeCollectionPage(
         [
@@ -233,6 +258,30 @@ def test_collect_recent_activates_favorites_rechecks_login_and_scrolls_its_conta
     items = collect_recent(page, page.url, limit=2)
 
     assert page.tab_calls == [("tab", "收藏", True)]
+    assert page.tab_clicks == 1
     assert page.body_lookups == 2
     assert page.scrolls == 1
     assert [item.video_id for item in items] == ["2", "1"]
+
+
+def test_collect_recent_retries_the_favorites_tab_once_after_a_timeout() -> None:
+    page = RetryFavoritesCollectionPage(
+        [[{"href": "https://www.douyin.com/video/1", "text": "favorite", "aria": ""}]]
+    )
+
+    items = collect_recent(page, page.url, limit=1)
+
+    assert [item.video_id for item in items] == ["1"]
+    assert page.tab_calls == [("tab", "收藏", True), ("tab", "收藏", True)]
+    assert page.tab_clicks == 2
+    assert page.activation_waits == 2
+
+
+def test_collect_recent_fails_closed_after_two_favorites_tab_timeouts() -> None:
+    page = NeverActivatesFavoritesCollectionPage([[]])
+
+    with pytest.raises(PlaywrightTimeoutError):
+        collect_recent(page, page.url, limit=1)
+
+    assert page.tab_calls == [("tab", "收藏", True), ("tab", "收藏", True)]
+    assert page.tab_clicks == 2

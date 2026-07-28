@@ -71,14 +71,20 @@ def _wait_for_anchor_growth(page: Any, previous_count: int) -> None:
 
 def _select_favorites_tab(page: Any) -> None:
     """Switch from the default works tab and verify that Favorites is active."""
-    page.get_by_role("tab", name=FAVORITES_TAB_NAME, exact=True).click()
-    page.wait_for_function(
-        """() => Array.from(document.querySelectorAll('[role="tab"]')).some(
-            tab => tab.getAttribute('aria-selected') === 'true'
-                && tab.textContent?.trim() === '收藏'
-        )""",
-        timeout=TAB_ACTIVE_TIMEOUT_MS,
-    )
+    for attempt in range(2):
+        try:
+            page.get_by_role("tab", name=FAVORITES_TAB_NAME, exact=True).click()
+            page.wait_for_function(
+                """() => Array.from(document.querySelectorAll('[role="tab"]')).some(
+                    tab => tab.getAttribute('aria-selected') === 'true'
+                        && tab.textContent?.trim() === '收藏'
+                )""",
+                timeout=TAB_ACTIVE_TIMEOUT_MS,
+            )
+            return
+        except PlaywrightTimeoutError:
+            if attempt == 1:
+                raise
 
 
 def _scroll_collection(page: Any) -> None:
