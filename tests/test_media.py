@@ -4,6 +4,7 @@ import os
 import subprocess
 import threading
 import time
+import socket
 
 import imageio_ffmpeg
 import pytest
@@ -23,6 +24,16 @@ from douyin_obsidian.media import (
     is_video_response,
     resolve_media_url,
 )
+
+
+@pytest.fixture(autouse=True)
+def approved_media_hosts_resolve_publicly(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "douyin_obsidian.media.socket.getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 443))
+        ],
+    )
 
 
 @pytest.mark.parametrize(
@@ -54,6 +65,44 @@ def test_media_url_policy_allows_known_douyin_media_hosts(url: str) -> None:
     from douyin_obsidian.media import _require_approved_media_url
 
     assert _require_approved_media_url(url) == url
+
+
+@pytest.mark.parametrize(
+    "address",
+    ["127.0.0.1", "10.0.0.1", "169.254.1.1", "192.0.2.1", "::1"],
+)
+def test_media_url_policy_rejects_nonpublic_dns_answers(address: str) -> None:
+    from douyin_obsidian.media import _require_approved_media_url
+
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    resolver = lambda *args, **kwargs: [
+        (family, socket.SOCK_STREAM, 6, "", (address, 443))
+    ]
+    with pytest.raises(MediaUnavailable, match="public"):
+        _require_approved_media_url(
+            "https://v3-web.douyinvod.com/video.mp4", resolver=resolver
+        )
+
+
+def test_media_redirect_revalidates_destination_dns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from douyin_obsidian.media import _redirect_target
+
+    import douyin_obsidian.media as media
+
+    monkeypatch.setattr(
+        media.socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))
+        ],
+    )
+    with pytest.raises(MediaUnavailable, match="public"):
+        _redirect_target(
+            "https://v3-web.douyinvod.com/video.mp4",
+            {"location": "https://v9-dy-o-abtest.zjcdn.com/next.mp4"},
+        )
 
 
 def test_media_downloader_disables_environment_proxies(monkeypatch: pytest.MonkeyPatch) -> None:

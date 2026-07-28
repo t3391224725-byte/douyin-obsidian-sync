@@ -12,7 +12,7 @@ import portalocker
 
 from douyin_obsidian.browser import BrowserSession
 from douyin_obsidian.collector import collect_recent
-from douyin_obsidian.config import AppConfig
+from douyin_obsidian.config import AppConfig, validate_collection_url
 from douyin_obsidian.media import UnsupportedContent, download_media, extract_audio, extract_frames, resolve_media_url
 from douyin_obsidian.logging_utils import configure_logging
 from douyin_obsidian.models import ProcessResult, RunSummary, VideoRecord, VideoStatus
@@ -141,6 +141,7 @@ def run_once(config: AppConfig, services: Services | None = None, discovery_limi
         raise ValueError("discovery_limit must be between 1 and 100")
     if not 0 <= claimed_limit <= 20:
         raise ValueError("process_limit must be between 0 and 20")
+    validate_collection_url(config.collection_url)
     config.ensure_directories()
     logger = configure_logging(config.logs_dir, config.log_retention_days)
     services = services or _real_services(config)
@@ -167,6 +168,49 @@ def run_once(config: AppConfig, services: Services | None = None, discovery_limi
             completed=sum(item.status is VideoStatus.COMPLETED for item in results),
             skipped=sum(item.status is VideoStatus.SKIPPED for item in results),
             failed_this_run=sum(item.status in {VideoStatus.PENDING, VideoStatus.FAILED} for item in results),
+            pending=services.state.pending_count(config.max_attempts),
+        )
+    finally:
+        if session is not None:
+            session.close()
+        lock.release()
+
+
+def run_selected(
+    config: AppConfig,
+    video_ids: list[str],
+    services: Services | None = None,
+) -> RunSummary:
+    """Regenerate exactly selected published IDs while holding the normal run lock."""
+    validate_collection_url(config.collection_url)
+    if not 1 <= len(video_ids) <= 20:
+        raise ValueError("between 1 and 20 video IDs are required")
+    config.ensure_directories()
+    logger = configure_logging(config.logs_dir, config.log_retention_days)
+    services = services or _real_services(config)
+    lock = portalocker.Lock(str(config.runtime_root / "run.lock"), mode="a", timeout=0)
+    try:
+        lock.acquire()
+    except portalocker.exceptions.LockException:
+        return RunSummary(already_running=True)
+    session: Any | None = None
+    try:
+        services.state.initialize()
+        session = services.browser_factory(config)
+        records = services.state.claim_completed_for_regeneration(
+            video_ids, config.max_attempts
+        )
+        results = [process_one(config, services, session, record) for record in records]
+        _invoke(services.publisher, "rebuild_index", services.state.completed_notes())
+        logger.info("stage=regenerate_index status=completed")
+        return RunSummary(
+            claimed=len(records),
+            completed=sum(item.status is VideoStatus.COMPLETED for item in results),
+            skipped=sum(item.status is VideoStatus.SKIPPED for item in results),
+            failed_this_run=sum(
+                item.status in {VideoStatus.PENDING, VideoStatus.FAILED}
+                for item in results
+            ),
             pending=services.state.pending_count(config.max_attempts),
         )
     finally:

@@ -6,13 +6,13 @@ from douyin_obsidian.config import AppConfig
 from douyin_obsidian.browser import LoginRequired
 from douyin_obsidian.media import UnsupportedContent
 from douyin_obsidian.models import DiscoveredVideo, PublishedNote, VideoRecord, VideoStatus
-from douyin_obsidian.pipeline import Services, process_one, run_once
+from douyin_obsidian.pipeline import Services, process_one, run_once, run_selected
 
 
 def config(tmp_path):
     vault = tmp_path / "vault"
     vault.mkdir()
-    return AppConfig(tmp_path, vault, tmp_path / "runtime", "https://example.test", "http://localhost:11434", "local", 100, 20, 3, 2, 5, 5)
+    return AppConfig(tmp_path, vault, tmp_path / "runtime", "https://www.douyin.com/user/self?showTab=collection", "http://localhost:11434", "local", 100, 20, 3, 2, 5, 5)
 
 
 def record(video_id="123"):
@@ -81,6 +81,60 @@ def test_requeued_completed_record_bypasses_reconciliation_and_regenerates(tmp_p
 
     assert result.status is VideoStatus.COMPLETED
     assert "media" in events and "publish" in events
+
+
+def test_run_selected_processes_only_requested_completed_ids_under_shared_lock(tmp_path):
+    from douyin_obsidian.state import StateStore
+
+    settings = config(tmp_path)
+    state = StateStore(settings.database_path)
+    state.initialize()
+    state.upsert_discovered(
+        [
+            DiscoveredVideo("999", "new pending", "https://www.douyin.com/video/999"),
+            DiscoveredVideo("123", "selected", "https://www.douyin.com/video/123"),
+            DiscoveredVideo("111", "backlog", "https://www.douyin.com/video/111"),
+        ]
+    )
+    [selected] = state.claim_batch({"123"}, limit=1, max_attempts=3)
+    state.mark_completed(selected.video_id, "notes/existing.md", "old-hash")
+    events: list[str] = []
+    services = service_bundle(state, events)
+    services = replace(
+        services,
+        collector=lambda *args: (_ for _ in ()).throw(
+            AssertionError("exact regeneration must not discover")
+        ),
+    )
+
+    summary = run_selected(settings, ["123"], services)
+
+    assert summary.claimed == 1 and summary.completed == 1
+    assert events == ["media", "transcribe", "ocr", "summarize", "publish", "index"]
+    remaining = state.claim_batch({"999"}, limit=10, max_attempts=3)
+    assert {item.video_id for item in remaining} == {"111", "999"}
+
+
+def test_run_selected_lock_contention_does_not_mutate_regeneration_state(
+    tmp_path, monkeypatch
+):
+    import portalocker
+    import douyin_obsidian.pipeline as pipeline
+
+    settings = config(tmp_path)
+    state = State()
+    services = service_bundle(state, [])
+
+    class Locked:
+        def acquire(self):
+            raise portalocker.exceptions.LockException()
+
+    monkeypatch.setattr(pipeline.portalocker, "Lock", lambda *args, **kwargs: Locked())
+
+    summary = run_selected(settings, ["123"], services)
+
+    assert summary.already_running
+    assert state.calls == []
 
 
 def test_unsupported_content_is_skipped_and_cleaned(tmp_path):

@@ -36,32 +36,19 @@ def test_run_prints_accurate_summary_including_pending(monkeypatch, tmp_path, ca
     )
 
 
-def test_requeue_cli_uses_state_api_without_running_pipeline(monkeypatch, tmp_path, capsys):
+def test_regenerate_cli_uses_exact_locked_pipeline(monkeypatch, tmp_path, capsys):
     calls: list[list[str]] = []
-
-    class Store:
-        def __init__(self, _: object) -> None:
-            pass
-
-        def initialize(self) -> None:
-            pass
-
-        def requeue_completed(self, ids: list[str]) -> int:
-            calls.append(ids)
-            return len(ids)
-
     config = fake_config(tmp_path)
-    config.database_path = tmp_path / "state.db"
     monkeypatch.setattr("douyin_obsidian.cli.AppConfig.load", lambda _: config)
-    monkeypatch.setattr("douyin_obsidian.state.StateStore", Store)
     monkeypatch.setattr(
-        "douyin_obsidian.cli.run_once",
-        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("must not run")),
+        "douyin_obsidian.cli.run_selected",
+        lambda cfg, ids: calls.append(ids)
+        or RunSummary(claimed=2, completed=2, pending=7),
     )
 
-    assert main(["requeue", "123", "456"]) == 0
+    assert main(["regenerate", "123", "456"]) == 0
     assert calls == [["123", "456"]]
-    assert capsys.readouterr().out.strip() == "requeued=2"
+    assert "claimed=2" in capsys.readouterr().out
 
 
 def test_validate_rejects_nonloopback_ollama_before_http_request(monkeypatch, tmp_path):

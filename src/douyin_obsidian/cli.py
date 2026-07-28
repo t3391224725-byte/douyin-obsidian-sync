@@ -10,7 +10,7 @@ import imageio_ffmpeg
 from douyin_obsidian.browser import BrowserSession, LoginRequired, SecurityChallenge
 from douyin_obsidian.config import AppConfig
 from douyin_obsidian.logging_utils import configure_logging
-from douyin_obsidian.pipeline import run_once
+from douyin_obsidian.pipeline import run_once, run_selected
 from douyin_obsidian.models import RunSummary
 from douyin_obsidian.ocr import rapidocr_model_params
 from douyin_obsidian.summarizer import validate_ollama_url
@@ -75,7 +75,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("login")
     discover = sub.add_parser("discover"); discover.add_argument("--limit", type=int, default=100, choices=range(1, 101))
     run = sub.add_parser("run"); run.add_argument("--limit", type=int, default=20, choices=range(0, 21))
-    requeue = sub.add_parser("requeue"); requeue.add_argument("video_ids", nargs="+")
+    regenerate = sub.add_parser("regenerate"); regenerate.add_argument("video_ids", nargs="+")
     sub.add_parser("prepare-models")
     sub.add_parser("validate")
     args = parser.parse_args(argv)
@@ -95,13 +95,8 @@ def main(argv: list[str] | None = None) -> int:
             result = run_once(config, discovery_limit=args.limit, process_limit=0)
         elif args.command == "run":
             result = run_once(config, process_limit=args.limit)
-        elif args.command == "requeue":
-            from douyin_obsidian.state import StateStore
-
-            store = StateStore(config.database_path)
-            store.initialize()
-            print(f"requeued={store.requeue_completed(args.video_ids)}")
-            return 0
+        elif args.command == "regenerate":
+            result = run_selected(config, args.video_ids)
         elif args.command == "prepare-models":
             from faster_whisper import WhisperModel
             from rapidocr import RapidOCR

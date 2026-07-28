@@ -3,6 +3,26 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlparse
+
+
+def validate_collection_url(collection_url: str) -> str:
+    """Accept only a credential-free HTTPS Douyin collection navigation URL."""
+    parsed = urlparse(collection_url)
+    try:
+        port = parsed.port
+    except ValueError as error:
+        raise ValueError("collection_url has an invalid port") from error
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname not in {"douyin.com", "www.douyin.com"}
+        or parsed.username is not None
+        or parsed.password is not None
+        or port not in (None, 443)
+        or parsed.fragment
+    ):
+        raise ValueError("collection_url must be an HTTPS Douyin URL")
+    return collection_url
 
 
 @dataclass(frozen=True)
@@ -32,6 +52,7 @@ class AppConfig:
             raise ValueError(f"vault_root is not a directory: {vault_root}")
         if runtime_root == vault_root or runtime_root.is_relative_to(vault_root):
             raise ValueError("runtime_root must be outside vault_root")
+        validate_collection_url(str(raw["collection_url"]))
         return cls(
             project_root=project_root,
             vault_root=vault_root,

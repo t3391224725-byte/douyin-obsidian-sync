@@ -112,22 +112,21 @@ def test_completed_notes_breaks_equal_sorting_keys_by_video_id(tmp_path: Path) -
     assert [item.video_id for item in store.completed_notes()] == ["a", "z"]
 
 
-def test_requeue_completed_is_atomic_selected_and_preserves_note_identity(tmp_path: Path) -> None:
+def test_regeneration_claim_is_atomic_selected_and_preserves_note_identity(tmp_path: Path) -> None:
     store = make_store(tmp_path)
     store.upsert_discovered([video(1), video(2)])
     store.claim_batch(set(), limit=2, max_attempts=3)
     store.mark_completed("1", "notes/one.md", "sha256:one")
     store.mark_completed("2", "notes/two.md", "sha256:two")
 
-    assert store.requeue_completed(["1"]) == 1
-    [record] = store.claim_batch(set(), limit=1, max_attempts=3)
+    [record] = store.claim_completed_for_regeneration(["1"], max_attempts=3)
     assert record.video_id == "1"
     assert record.note_path == "notes/one.md"
     assert record.content_hash == "sha256:one"
     assert record.attempts == 0
 
 
-def test_requeue_completed_rejects_unknown_or_noncompleted_without_partial_update(
+def test_regeneration_claim_rejects_unknown_or_unpublished_without_partial_update(
     tmp_path: Path,
 ) -> None:
     store = make_store(tmp_path)
@@ -135,7 +134,26 @@ def test_requeue_completed_rejects_unknown_or_noncompleted_without_partial_updat
     store.claim_batch(set(), limit=1, max_attempts=3)
     store.mark_completed("1", "notes/one.md", "sha256:one")
 
-    with pytest.raises(ValueError, match="completed"):
-        store.requeue_completed(["1", "2", "999"])
+    with pytest.raises(ValueError, match="published"):
+        store.claim_completed_for_regeneration(["1", "2", "999"], max_attempts=3)
 
     assert [item.video_id for item in store.completed_notes()] == ["1"]
+
+
+def test_claim_completed_for_regeneration_atomically_claims_exact_ids_only(
+    tmp_path: Path,
+) -> None:
+    store = make_store(tmp_path)
+    store.upsert_discovered([video(9), video(8), video(2), video(1)])
+    claimed = store.claim_batch({"9", "8"}, limit=2, max_attempts=3)
+    assert {item.video_id for item in claimed} == {"8", "9"}
+    store.mark_completed("8", "notes/eight.md", "sha256:eight")
+    store.mark_completed("9", "notes/nine.md", "sha256:nine")
+
+    selected = store.claim_completed_for_regeneration(["8"], max_attempts=3)
+
+    assert [item.video_id for item in selected] == ["8"]
+    assert selected[0].status is VideoStatus.PROCESSING
+    assert selected[0].note_path == "notes/eight.md"
+    remaining = store.claim_batch({"1", "2"}, limit=10, max_attempts=3)
+    assert {item.video_id for item in remaining} == {"1", "2"}

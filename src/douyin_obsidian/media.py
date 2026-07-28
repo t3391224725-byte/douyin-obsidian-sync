@@ -7,6 +7,7 @@ import subprocess
 import time
 import asyncio
 import ipaddress
+import socket
 import threading
 from dataclasses import dataclass
 from uuid import uuid4
@@ -156,7 +157,7 @@ def _header(headers: Any, name: str) -> str | None:
     return None
 
 
-def _require_approved_media_url(url: str) -> str:
+def _require_approved_media_url(url: str, *, resolver: Any | None = None) -> str:
     parsed = urlparse(url)
     if (
         parsed.scheme.lower() != "https"
@@ -184,6 +185,22 @@ def _require_approved_media_url(url: str) -> str:
         for suffix in _APPROVED_MEDIA_HOST_SUFFIXES
     ):
         raise MediaUnavailable("media URL host is not approved")
+    resolve = resolver or socket.getaddrinfo
+    try:
+        answers = resolve(hostname, 443, type=socket.SOCK_STREAM)
+    except (OSError, socket.gaierror) as error:
+        raise MediaUnavailable("media URL host could not be resolved") from error
+    if not answers:
+        raise MediaUnavailable("media URL host could not be resolved")
+    try:
+        addresses = [
+            ipaddress.ip_address(str(answer[4][0]).split("%", 1)[0])
+            for answer in answers
+        ]
+    except (IndexError, TypeError, ValueError) as error:
+        raise MediaUnavailable("media URL host returned an invalid address") from error
+    if any(not address.is_global for address in addresses):
+        raise MediaUnavailable("media URL host must resolve only to public addresses")
     return url
 
 

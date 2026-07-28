@@ -70,3 +70,30 @@ def test_ensure_directories_creates_only_expected_roots(tmp_path: Path) -> None:
     assert config.temp_dir.is_dir()
     assert config.models_dir.is_dir()
     assert config.notes_root.is_dir()
+
+
+@pytest.mark.parametrize(
+    "collection_url",
+    [
+        "http://www.douyin.com/user/self?showTab=collection",
+        "https://evil.example/user/self?showTab=collection",
+        "https://douyin.com.attacker.test/user/self",
+        "https://user@www.douyin.com/user/self",
+        "https://www.douyin.com:444/user/self",
+    ],
+)
+def test_load_rejects_collection_urls_outside_https_douyin(
+    tmp_path: Path, collection_url: str
+) -> None:
+    project = tmp_path / "project"
+    vault = tmp_path / "vault"
+    runtime = tmp_path / "runtime"
+    vault.mkdir()
+    write_settings(project, vault, runtime)
+    settings_path = project / "config" / "settings.json"
+    settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    settings["collection_url"] = collection_url
+    settings_path.write_text(json.dumps(settings), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="collection_url"):
+        AppConfig.load(project)

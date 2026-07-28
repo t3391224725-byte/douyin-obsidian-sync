@@ -82,13 +82,15 @@ uv run --locked python -m douyin_obsidian run --limit 20
 Only one run may process work at a time.  Starting a second run while one is
 active returns without processing another batch.
 
-To regenerate only selected completed notes, requeue their numeric Douyin video
-IDs through the supported state operation. The existing note path is retained and
-atomically replaced after successful processing; a failed regeneration leaves the
-old note in place:
+To regenerate only selected completed notes, use the exact locked regeneration
+command with up to 20 numeric Douyin video IDs. It acquires the same `run.lock` as
+the nightly job, atomically claims only those IDs, performs no discovery, and
+atomically replaces each existing safe note path after successful processing. A
+failed regeneration leaves the old note file in place and can be retried with the
+same command:
 
 ```powershell
-uv run --locked python -m douyin_obsidian requeue 1234567890123456789 9876543210987654321
+uv run --locked python -m douyin_obsidian regenerate 1234567890123456789 9876543210987654321
 ```
 
 ## Where data is stored
