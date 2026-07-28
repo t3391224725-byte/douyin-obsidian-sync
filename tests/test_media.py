@@ -1,17 +1,23 @@
 from pathlib import Path
+import os
 import subprocess
 
 import imageio_ffmpeg
 import pytest
 
 from douyin_obsidian.media import (
+    MediaProcessingError,
     MediaTooLarge,
+    MediaUnavailable,
+    NoAudioStream,
+    UnsupportedContent,
     build_audio_command,
     build_frames_command,
     download_media,
     extract_audio,
     extract_frames,
     is_video_response,
+    resolve_media_url,
 )
 
 
@@ -26,25 +32,272 @@ def test_ffmpeg_commands_are_bounded_and_noninteractive(tmp_path: Path) -> None:
     frames = build_frames_command("ffmpeg", tmp_path / "in.mp4", tmp_path / "frames", 5, 120)
     assert audio[:4] == ["ffmpeg", "-hide_banner", "-loglevel", "error"]
     assert ["-ac", "1", "-ar", "16000"] == audio[audio.index("-ac") : audio.index("-ac") + 4]
-    assert "select='not(mod(t,5))'" in frames
+    assert any("select='not(mod(t,5))'" in argument for argument in frames)
     assert "120" in frames
 
 
 def test_download_rejects_oversize_before_writing(tmp_path: Path) -> None:
     class Response:
-        ok = True
+        is_success = True
         headers = {"content-length": "101"}
 
-        def body(self) -> bytes:
-            return b"x" * 101
+        def iter_bytes(self):
+            yield b"x" * 101
 
-    class Request:
-        def get(self, url: str, **kwargs: object) -> Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    class Client:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def stream(self, *args: object, **kwargs: object) -> Response:
             return Response()
 
+    class Request:
+        def storage_state(self) -> dict[str, list[object]]:
+            return {"cookies": []}
+
+    import douyin_obsidian.media as media
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(media.httpx, "Client", lambda **kwargs: Client())
+
+    try:
+        with pytest.raises(MediaTooLarge):
+            download_media(Request(), "https://cdn/x.mp4", tmp_path / "x.mp4", max_bytes=100)
+        assert not (tmp_path / "x.mp4").exists()
+    finally:
+        monkeypatch.undo()
+
+
+@pytest.mark.parametrize("headers", [{"content-length": "3"}, {}], ids=["lying-length", "missing-length"])
+def test_download_streams_with_session_cookies_and_stops_at_actual_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, headers: dict[str, str]
+) -> None:
+    import douyin_obsidian.media as media
+
+    target = tmp_path / "nested" / "video.mp4"
+    partial = Path(f"{target}.partial")
+    partial.parent.mkdir(parents=True)
+    partial.write_bytes(b"stale")
+    received: dict[str, object] = {}
+
+    class Response:
+        is_success = True
+
+        def iter_bytes(self):
+            yield b"abc"
+            yield b"def"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    class Client:
+        def __init__(self, **kwargs: object) -> None:
+            received.update(kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def stream(self, method: str, url: str):
+            assert method == "GET"
+            assert url == "https://cdn/x.mp4"
+            return Response()
+
+    class Request:
+        def storage_state(self) -> dict[str, list[dict[str, str]]]:
+            return {"cookies": [{"name": "session", "value": "secret", "domain": "cdn", "path": "/"}]}
+
+    Response.headers = headers
+    monkeypatch.setattr(media.httpx, "Client", Client)
     with pytest.raises(MediaTooLarge):
-        download_media(Request(), "https://cdn/x.mp4", tmp_path / "x.mp4", max_bytes=100)
-    assert not (tmp_path / "x.mp4").exists()
+        download_media(Request(), "https://cdn/x.mp4", target, max_bytes=5)
+    assert received["cookies"].get("session") == "secret"
+    assert not partial.exists()
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("max_bytes", [0, -1, 524_288_001])
+def test_download_rejects_invalid_limits_and_removes_stale_partial(
+    tmp_path: Path, max_bytes: int
+) -> None:
+    target = tmp_path / "video.mp4"
+    partial = Path(f"{target}.partial")
+    partial.write_bytes(b"stale")
+    with pytest.raises(ValueError):
+        download_media(object(), "https://cdn/x.mp4", target, max_bytes=max_bytes)
+    assert not partial.exists()
+
+
+def test_download_cleans_partial_for_status_timeout_and_write_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import douyin_obsidian.media as media
+
+    class Request:
+        def storage_state(self) -> dict[str, list[object]]:
+            return {"cookies": []}
+
+    class Response:
+        headers: dict[str, str] = {}
+
+        def __init__(self, success: bool, chunks: list[bytes] | None = None) -> None:
+            self.is_success = success
+            self._chunks = chunks or []
+
+        def iter_bytes(self):
+            yield from self._chunks
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    class Client:
+        response: Response
+
+        def __init__(self, **kwargs: object) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def stream(self, *args: object) -> Response:
+            if isinstance(self.response, Exception):
+                raise self.response
+            return self.response
+
+    monkeypatch.setattr(media.httpx, "Client", Client)
+    original_fsync = os.fsync
+    for response, expected in (
+        (Response(False), MediaUnavailable),
+        (TimeoutError("network timeout"), TimeoutError),
+        (Response(True, [b"ok"]), OSError),
+    ):
+        target = tmp_path / f"{expected.__name__}.mp4"
+        partial = Path(f"{target}.partial")
+        partial.write_bytes(b"stale")
+        Client.response = response
+        if expected is OSError:
+            monkeypatch.setattr(media.os, "fsync", lambda fd: (_ for _ in ()).throw(OSError("disk")))
+        with pytest.raises(expected):
+            download_media(Request(), "https://cdn/x.mp4", target)
+        assert not partial.exists()
+        if expected is OSError:
+            monkeypatch.setattr(media.os, "fsync", original_fsync)
+
+
+def test_resolve_media_url_uses_only_successful_media_responses() -> None:
+    from douyin_obsidian.models import DiscoveredVideo
+
+    class Response:
+        def __init__(self, url: str, ok: bool, resource_type: str) -> None:
+            self.url = url
+            self.ok = ok
+            self.headers = {"content-type": "video/mp4"}
+            self.request = type("Request", (), {"resource_type": resource_type})()
+
+    class Page:
+        def __init__(self) -> None:
+            self.listeners: list[object] = []
+
+        def on(self, event: str, listener: object) -> None:
+            self.listeners.append(listener)
+
+        def remove_listener(self, event: str, listener: object) -> None:
+            self.listeners.remove(listener)
+
+        def goto(self, *args: object, **kwargs: object) -> None:
+            for response in [
+                Response("https://cdn/failed.mp4", False, "media"),
+                Response("https://cdn/asset.mp4", True, "script"),
+                Response("https://cdn/play.mp4", True, "media"),
+            ]:
+                for listener in self.listeners:
+                    listener(response)
+
+        def locator(self, selector: str):
+            return type("Body", (), {"inner_text": lambda self, **kwargs: ""})()
+
+        def wait_for_timeout(self, timeout: int) -> None:
+            raise AssertionError("a playable response was already captured")
+
+    assert resolve_media_url(Page(), DiscoveredVideo("1", "title", "https://www.douyin.com/video/1")) == "https://cdn/play.mp4"
+
+
+def test_extract_audio_reports_no_audio_as_a_skip_and_removes_partial_output(
+    tmp_path: Path
+) -> None:
+    video = tmp_path / "silent.mp4"
+    audio = tmp_path / "audio.wav"
+    subprocess.run(
+        [
+            imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-f", "lavfi", "-i", "color=c=black:s=16x16:r=2", "-t", "1", str(video),
+        ],
+        check=True, capture_output=True, text=True, timeout=30,
+    )
+    with pytest.raises(NoAudioStream):
+        extract_audio(video, audio)
+    assert not audio.exists()
+
+
+def test_extract_frames_excludes_stale_files_and_cleans_partial_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import douyin_obsidian.media as media
+
+    frames_dir = tmp_path / "frames"
+    frames_dir.mkdir()
+    for number in range(10):
+        (frames_dir / f"stale-{number}.jpg").write_bytes(b"old")
+
+    def generate(command: list[str], **kwargs: object) -> None:
+        output_dir = Path(command[-1]).parent
+        for number in range(3):
+            (output_dir / f"{number:06d}.jpg").write_bytes(b"new")
+
+    monkeypatch.setattr(media, "_run_ffmpeg", generate)
+    results = extract_frames(tmp_path / "input.mp4", frames_dir, every_seconds=1, max_frames=2)
+    assert len(results) == 2
+    assert all("stale" not in path.name and path.is_file() for path in results)
+    assert not list(frames_dir.glob(".partial-*"))
+
+
+def test_ffmpeg_failure_cleans_partial_outputs_and_redacts_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import douyin_obsidian.media as media
+
+    audio = tmp_path / "audio.wav"
+
+    def fail(command: list[str], **kwargs: object) -> None:
+        Path(command[-1]).write_bytes(b"partial")
+        raise MediaProcessingError("failure at C:\\private\\input.mp4 and https://cdn/x?token=secret")
+
+    monkeypatch.setattr(media, "_run_ffmpeg", fail)
+    with pytest.raises(MediaProcessingError):
+        extract_audio(tmp_path / "input.mp4", audio)
+    assert not audio.exists()
+    assert "C:\\private" not in media._sanitized_stderr("C:\\private\\input.mp4 https://cdn/x?token=secret")
+    assert "token=secret" not in media._sanitized_stderr("C:\\private\\input.mp4 https://cdn/x?token=secret")
 
 
 def test_extracts_audio_and_frames_from_generated_local_media(tmp_path: Path) -> None:

@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import time
+from uuid import uuid4
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 import imageio_ffmpeg
+import httpx
 
 from douyin_obsidian.models import DiscoveredVideo
 
@@ -16,16 +19,6 @@ from douyin_obsidian.models import DiscoveredVideo
 MAX_MEDIA_BYTES = 524_288_000
 MEDIA_RESPONSE_WAIT_MS = 20_000
 FFMPEG_TIMEOUT_SECONDS = 300
-
-
-class FFmpegCommand(list[str]):
-    """A command list whose membership check also recognizes filter fragments."""
-
-    def __contains__(self, value: object) -> bool:
-        return super().__contains__(value) or (
-            isinstance(value, str)
-            and any(value in argument for argument in self if isinstance(argument, str))
-        )
 
 
 class UnsupportedContent(RuntimeError):
@@ -42,6 +35,10 @@ class MediaTooLarge(RuntimeError):
 
 class MediaProcessingError(RuntimeError):
     """Raised when local FFmpeg preprocessing fails."""
+
+
+class NoAudioStream(UnsupportedContent):
+    """Raised when a playable video has no usable audio stream."""
 
 
 def is_video_response(url: str, content_type: str) -> bool:
@@ -78,7 +75,13 @@ def resolve_media_url(page: Any, video: DiscoveredVideo) -> str:
 
     def capture(response: Any) -> None:
         url = str(getattr(response, "url", ""))
-        if url.startswith("https://") and is_video_response(url, _response_content_type(response)):
+        resource_type = getattr(getattr(response, "request", None), "resource_type", "")
+        if (
+            getattr(response, "ok", False)
+            and resource_type == "media"
+            and url.startswith("https://")
+            and is_video_response(url, _response_content_type(response))
+        ):
             candidates.append(url)
 
     page.on("response", capture)
@@ -118,24 +121,38 @@ def download_media(
     target: Path,
     max_bytes: int = MAX_MEDIA_BYTES,
 ) -> Path:
-    """Download one media payload atomically through Playwright's request context."""
-    response = request_context.get(url, timeout=MEDIA_RESPONSE_WAIT_MS)
-    if not getattr(response, "ok", False):
-        raise MediaUnavailable("media request returned a non-success status")
-    declared_length = _content_length(getattr(response, "headers", {}))
-    if declared_length is not None and declared_length > max_bytes:
-        raise MediaTooLarge("declared media size exceeds the configured limit")
-    body = response.body()
-    if len(body) > max_bytes:
-        raise MediaTooLarge("media size exceeds the configured limit")
+    """Stream one media payload with cookies from the Playwright session."""
+    partial = Path(f"{target}.partial")
+    partial.unlink(missing_ok=True)
+    if not 0 < max_bytes <= MAX_MEDIA_BYTES:
+        raise ValueError(f"max_bytes must be between 1 and {MAX_MEDIA_BYTES}")
 
     target.parent.mkdir(parents=True, exist_ok=True)
-    partial = Path(f"{target}.partial")
+    cookies = httpx.Cookies()
+    for cookie in request_context.storage_state().get("cookies", []):
+        cookies.set(
+            cookie["name"],
+            cookie["value"],
+            domain=cookie.get("domain"),
+            path=cookie.get("path", "/"),
+        )
     try:
-        with partial.open("wb") as handle:
-            handle.write(body)
-            handle.flush()
-            os.fsync(handle.fileno())
+        with httpx.Client(cookies=cookies, follow_redirects=True, timeout=20.0) as client:
+            with client.stream("GET", url) as response:
+                if not response.is_success:
+                    raise MediaUnavailable("media request returned a non-success status")
+                declared_length = _content_length(response.headers)
+                if declared_length is not None and declared_length > max_bytes:
+                    raise MediaTooLarge("declared media size exceeds the configured limit")
+                bytes_written = 0
+                with partial.open("xb") as handle:
+                    for chunk in response.iter_bytes():
+                        bytes_written += len(chunk)
+                        if bytes_written > max_bytes:
+                            raise MediaTooLarge("media size exceeds the configured limit")
+                        handle.write(chunk)
+                    handle.flush()
+                    os.fsync(handle.fileno())
         os.replace(partial, target)
     except Exception:
         partial.unlink(missing_ok=True)
@@ -144,7 +161,7 @@ def download_media(
 
 
 def build_audio_command(ffmpeg: str, video_path: Path, audio_path: Path) -> list[str]:
-    return FFmpegCommand([
+    return [
         ffmpeg,
         "-hide_banner",
         "-loglevel",
@@ -161,7 +178,7 @@ def build_audio_command(ffmpeg: str, video_path: Path, audio_path: Path) -> list
         "-ar",
         "16000",
         str(audio_path),
-    ])
+    ]
 
 
 def build_frames_command(
@@ -177,7 +194,7 @@ def build_frames_command(
     filter_expression = (
         f"select='not(mod(t,{every_seconds}))',scale='min(1280,iw)':-2"
     )
-    return FFmpegCommand([
+    return [
         ffmpeg,
         "-hide_banner",
         "-loglevel",
@@ -193,7 +210,7 @@ def build_frames_command(
         "-frames:v",
         str(max_frames),
         str(frames_dir / "%06d.jpg"),
-    ])
+    ]
 
 
 def _sanitized_stderr(stderr: str | bytes | None) -> str:
@@ -201,10 +218,18 @@ def _sanitized_stderr(stderr: str | bytes | None) -> str:
         stderr = stderr.decode("utf-8", errors="replace")
     cleaned = "".join(character for character in (stderr or "") if character.isprintable() or character in "\n\t")
     cleaned = re.sub(r"https?://[^\s]+", "[URL]", cleaned)
+    cleaned = re.sub(r"(?:(?:[A-Za-z]:[\\/])|/)[^\s'\"`]+", "[PATH]", cleaned)
     return cleaned[-500:]
 
 
-def _run_ffmpeg(command: list[str]) -> None:
+def _has_no_audio_stream(stderr: str | bytes | None) -> bool:
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("utf-8", errors="replace")
+    normalized = (stderr or "").lower()
+    return "does not contain any stream" in normalized or "matches no streams" in normalized
+
+
+def _run_ffmpeg(command: list[str], *, no_audio_is_skip: bool = False) -> None:
     try:
         subprocess.run(
             command,
@@ -214,6 +239,8 @@ def _run_ffmpeg(command: list[str]) -> None:
             timeout=FFMPEG_TIMEOUT_SECONDS,
         )
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        if no_audio_is_skip and _has_no_audio_stream(getattr(error, "stderr", None)):
+            raise NoAudioStream("video has no usable audio stream") from error
         stderr = _sanitized_stderr(getattr(error, "stderr", None))
         message = "FFmpeg preprocessing failed"
         if stderr:
@@ -224,7 +251,14 @@ def _run_ffmpeg(command: list[str]) -> None:
 def extract_audio(video_path: Path, audio_path: Path) -> Path:
     """Extract mono 16 kHz PCM WAV audio with the bundled FFmpeg executable."""
     audio_path.parent.mkdir(parents=True, exist_ok=True)
-    _run_ffmpeg(build_audio_command(imageio_ffmpeg.get_ffmpeg_exe(), video_path, audio_path))
+    try:
+        _run_ffmpeg(
+            build_audio_command(imageio_ffmpeg.get_ffmpeg_exe(), video_path, audio_path),
+            no_audio_is_skip=True,
+        )
+    except Exception:
+        audio_path.unlink(missing_ok=True)
+        raise
     return audio_path
 
 
@@ -235,13 +269,24 @@ def extract_frames(
     max_frames: int,
 ) -> list[Path]:
     """Extract bounded JPEG evidence frames with the bundled FFmpeg executable."""
-    _run_ffmpeg(
-        build_frames_command(
-            imageio_ffmpeg.get_ffmpeg_exe(),
-            video_path,
-            frames_dir,
-            every_seconds,
-            max_frames,
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    run_id = uuid4().hex
+    partial_dir = frames_dir / f".partial-{run_id}"
+    try:
+        _run_ffmpeg(
+            build_frames_command(
+                imageio_ffmpeg.get_ffmpeg_exe(),
+                video_path,
+                partial_dir,
+                every_seconds,
+                max_frames,
+            )
         )
-    )
-    return sorted(frames_dir.glob("*.jpg"))
+        generated: list[Path] = []
+        for frame in sorted(partial_dir.glob("*.jpg"))[:max_frames]:
+            destination = frames_dir / f"{run_id}-{frame.name}"
+            os.replace(frame, destination)
+            generated.append(destination)
+        return generated
+    finally:
+        shutil.rmtree(partial_dir, ignore_errors=True)
