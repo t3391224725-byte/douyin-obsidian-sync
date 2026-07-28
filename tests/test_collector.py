@@ -111,7 +111,7 @@ class FakeCollectionPage:
         if "aria-selected" in expression:
             assert self.favorites_active
             assert arg is None
-            assert timeout == 3_000
+            assert timeout == 10_000
             return
         assert "querySelectorAll" in expression
         assert isinstance(arg, int)
