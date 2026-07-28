@@ -1,4 +1,5 @@
 from pathlib import Path
+import re
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -6,6 +7,11 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 def read_installer() -> str:
     return (PROJECT_ROOT / "scripts" / "install-task.ps1").read_text(encoding="utf-8")
+
+
+def executable_script(script: str) -> str:
+    """Exclude full-line comments so assertions require executable checks."""
+    return "\n".join(line for line in script.splitlines() if not line.lstrip().startswith("#"))
 
 
 def test_installer_declares_the_required_daily_catch_up_task_contract() -> None:
@@ -43,3 +49,23 @@ def test_installer_locks_the_action_to_the_resolved_run_script_and_verifies_it()
     assert "Register-ScheduledTask" in script
     assert "Get-ScheduledTask -TaskName" in script
     assert "StartWhenAvailable" in script
+
+
+def test_installer_semantically_verifies_all_registered_settings_and_principal() -> None:
+    script = executable_script(read_installer())
+
+    for readback_field in (
+        r"\$registeredTask\.Settings\.MultipleInstances",
+        r"\$registeredTask\.Settings\.RunOnlyIfNetworkAvailable",
+        r"\$registeredTask\.Settings\.ExecutionTimeLimit",
+        r"\$registeredTask\.Principal\.UserId",
+        r"\$registeredTask\.Principal\.LogonType",
+        r"\$registeredTask\.Principal\.RunLevel",
+    ):
+        assert re.search(readback_field, script)
+
+    assert "IgnoreNew" in script
+    assert "InteractiveToken" in script
+    assert "Limited" in script
+    assert "New-TimeSpan -Hours 8" in script
+    assert script.count("throw ") >= 7

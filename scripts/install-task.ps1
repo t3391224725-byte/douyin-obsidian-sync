@@ -2,6 +2,7 @@ $ErrorActionPreference = 'Stop'
 
 # 抖音收藏到Obsidian
 $taskName = ([string]::Concat([char]0x6296, [char]0x97F3, [char]0x6536, [char]0x85CF, [char]0x5230) + 'Obsidian')
+$expectedUser = "$env:USERDOMAIN\$env:USERNAME"
 $runScript = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot 'run.ps1') -ErrorAction Stop).Path
 $projectRoot = (Resolve-Path -LiteralPath (Split-Path -Parent $PSScriptRoot) -ErrorAction Stop).Path
 
@@ -17,7 +18,7 @@ $actionArguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $runScrip
 $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $actionArguments -WorkingDirectory $projectRoot
 $trigger = New-ScheduledTaskTrigger -Daily -At '22:30'
 $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -RunOnlyIfNetworkAvailable -ExecutionTimeLimit (New-TimeSpan -Hours 8)
-$principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType InteractiveToken -RunLevel Limited
+$principal = New-ScheduledTaskPrincipal -UserId $expectedUser -LogonType InteractiveToken -RunLevel Limited
 
 Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description 'Sync new Douyin favorites to local Obsidian cards; catch up at next sign-in.' -Force | Out-Null
 
@@ -39,4 +40,38 @@ if ($registeredTrigger.Count -ne 1) {
 
 if (-not $registeredTask.Settings.StartWhenAvailable) {
     throw 'Scheduled task is not configured to catch up missed runs.'
+}
+
+$multipleInstances = [string]$registeredTask.Settings.MultipleInstances
+if ($multipleInstances -notin @('IgnoreNew', '2')) {
+    throw "Scheduled task must ignore a new instance while one is running; got: $multipleInstances"
+}
+
+if (-not [bool]$registeredTask.Settings.RunOnlyIfNetworkAvailable) {
+    throw 'Scheduled task must require network availability.'
+}
+
+$registeredExecutionLimit = $registeredTask.Settings.ExecutionTimeLimit
+$registeredExecutionLimitText = ([string]$registeredExecutionLimit).Trim()
+$isEightHourExecutionLimit = (
+    ($registeredExecutionLimit -is [TimeSpan] -and $registeredExecutionLimit -eq (New-TimeSpan -Hours 8)) -or
+    $registeredExecutionLimitText -match '^P(?:0*D)?T0*8H(?:0*M)?(?:0*S)?$' -or
+    $registeredExecutionLimitText -match '^0?8:00:00(?:\.0+)?$'
+)
+if (-not $isEightHourExecutionLimit) {
+    throw "Scheduled task execution limit must be exactly eight hours; got: $registeredExecutionLimitText"
+}
+
+if ([string]$registeredTask.Principal.UserId -ine $expectedUser) {
+    throw "Scheduled task principal user does not match the current user: $expectedUser"
+}
+
+$registeredLogonType = [string]$registeredTask.Principal.LogonType
+if ($registeredLogonType -notin @('InteractiveToken', '3')) {
+    throw "Scheduled task must use InteractiveToken logon; got: $registeredLogonType"
+}
+
+$registeredRunLevel = [string]$registeredTask.Principal.RunLevel
+if ($registeredRunLevel -notin @('Limited', '0')) {
+    throw "Scheduled task must use limited privilege; got: $registeredRunLevel"
 }
