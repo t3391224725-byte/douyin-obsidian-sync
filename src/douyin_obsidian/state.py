@@ -1,0 +1,182 @@
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path, PureWindowsPath
+
+from douyin_obsidian.models import DiscoveredVideo, VideoRecord, VideoStatus
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS videos (
+  video_id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  url TEXT NOT NULL,
+  first_seen TEXT NOT NULL,
+  discovery_rank INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  note_path TEXT,
+  content_hash TEXT
+);
+"""
+
+
+class StateStore:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def initialize(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(self.path) as connection:
+            connection.execute(SCHEMA)
+        connection.close()
+
+    def recover_interrupted(self) -> int:
+        with sqlite3.connect(self.path) as connection:
+            cursor = connection.execute(
+                "UPDATE videos SET status = ? WHERE status = ?",
+                (VideoStatus.PENDING.value, VideoStatus.PROCESSING.value),
+            )
+            recovered = cursor.rowcount
+        connection.close()
+        return recovered
+
+    def upsert_discovered(self, videos: list[DiscoveredVideo]) -> set[str]:
+        newly_inserted: set[str] = set()
+        first_seen = datetime.now(timezone.utc).isoformat()
+        with sqlite3.connect(self.path) as connection:
+            for rank, video in enumerate(videos):
+                exists = connection.execute(
+                    "SELECT 1 FROM videos WHERE video_id = ?", (video.video_id,)
+                ).fetchone()
+                connection.execute(
+                    """
+                    INSERT INTO videos (video_id, title, url, first_seen, discovery_rank)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(video_id) DO UPDATE SET
+                      title = excluded.title,
+                      url = excluded.url,
+                      discovery_rank = excluded.discovery_rank
+                    """,
+                    (video.video_id, video.title, video.url, first_seen, rank),
+                )
+                if exists is None:
+                    newly_inserted.add(video.video_id)
+        connection.close()
+        return newly_inserted
+
+    def claim_batch(
+        self, new_ids: set[str], limit: int, max_attempts: int
+    ) -> list[VideoRecord]:
+        if limit <= 0:
+            return []
+
+        if new_ids:
+            placeholders = ", ".join("?" for _ in new_ids)
+            priority = f"CASE WHEN video_id IN ({placeholders}) THEN 0 ELSE 1 END"
+            priority_parameters = tuple(new_ids)
+        else:
+            priority = "CASE WHEN 1 THEN 0 END"
+            priority_parameters = ()
+
+        with sqlite3.connect(self.path) as connection:
+            connection.row_factory = sqlite3.Row
+            connection.execute("BEGIN IMMEDIATE")
+            rows = connection.execute(
+                f"""
+                SELECT * FROM videos
+                WHERE status = ? AND attempts < ?
+                ORDER BY {priority}, discovery_rank ASC, first_seen DESC
+                LIMIT ?
+                """,
+                (VideoStatus.PENDING.value, max_attempts, *priority_parameters, limit),
+            ).fetchall()
+            connection.executemany(
+                "UPDATE videos SET status = ? WHERE video_id = ?",
+                [(VideoStatus.PROCESSING.value, row["video_id"]) for row in rows],
+            )
+        connection.close()
+        return [self._record(row, status=VideoStatus.PROCESSING) for row in rows]
+
+    def mark_completed(self, video_id: str, note_path: str, content_hash: str) -> None:
+        relative_path = self._relative_posix_path(note_path)
+        with sqlite3.connect(self.path) as connection:
+            connection.execute(
+                """
+                UPDATE videos
+                SET status = ?, note_path = ?, content_hash = ?, last_error = NULL
+                WHERE video_id = ?
+                """,
+                (VideoStatus.COMPLETED.value, relative_path, content_hash, video_id),
+            )
+        connection.close()
+
+    def mark_skipped(self, video_id: str, reason: str) -> None:
+        with sqlite3.connect(self.path) as connection:
+            connection.execute(
+                "UPDATE videos SET status = ?, last_error = ? WHERE video_id = ?",
+                (VideoStatus.SKIPPED.value, reason[:500], video_id),
+            )
+        connection.close()
+
+    def mark_failure(self, video_id: str, error: str, max_attempts: int) -> VideoStatus:
+        with sqlite3.connect(self.path) as connection:
+            row = connection.execute(
+                "SELECT attempts FROM videos WHERE video_id = ?", (video_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(video_id)
+            attempts = row[0] + 1
+            status = (
+                VideoStatus.FAILED
+                if attempts >= max_attempts
+                else VideoStatus.PENDING
+            )
+            connection.execute(
+                """
+                UPDATE videos SET attempts = ?, status = ?, last_error = ?
+                WHERE video_id = ?
+                """,
+                (attempts, status.value, error[:500], video_id),
+            )
+        connection.close()
+        return status
+
+    def completed_notes(self) -> list[VideoRecord]:
+        with sqlite3.connect(self.path) as connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute(
+                """
+                SELECT * FROM videos
+                WHERE status = ? AND note_path IS NOT NULL
+                ORDER BY first_seen DESC
+                """,
+                (VideoStatus.COMPLETED.value,),
+            ).fetchall()
+        connection.close()
+        return [self._record(row) for row in rows]
+
+    @staticmethod
+    def _record(row: sqlite3.Row, status: VideoStatus | None = None) -> VideoRecord:
+        first_seen = datetime.fromisoformat(row["first_seen"])
+        if first_seen.tzinfo is None:
+            first_seen = first_seen.replace(tzinfo=timezone.utc)
+        return VideoRecord(
+            video_id=row["video_id"],
+            title=row["title"],
+            url=row["url"],
+            first_seen=first_seen,
+            discovery_rank=row["discovery_rank"],
+            status=status or VideoStatus(row["status"]),
+            attempts=row["attempts"],
+            last_error=row["last_error"],
+            note_path=row["note_path"],
+            content_hash=row["content_hash"],
+        )
+
+    @staticmethod
+    def _relative_posix_path(note_path: str) -> str:
+        path = Path(note_path)
+        if path.is_absolute() or PureWindowsPath(note_path).is_absolute():
+            raise ValueError("note_path must be vault-relative")
+        return note_path.replace("\\", "/")
