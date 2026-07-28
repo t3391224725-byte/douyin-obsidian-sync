@@ -34,9 +34,24 @@ def safe_filename(generated_on: date, title: str, video_id: str) -> str:
     cleaned_title = _SEPARATORS.sub("-", cleaned_title).strip("-. ") or "untitled"
     if cleaned_title.split(".", 1)[0].upper() in _WINDOWS_RESERVED:
         cleaned_title = f"{cleaned_title}-note"
-    available = 179 - len(prefix) - len(suffix)
-    cleaned_title = cleaned_title[:available].rstrip(". ") or "untitled"
+    available = 179 - _utf16_units(prefix) - _utf16_units(suffix)
+    cleaned_title = _truncate_utf16(cleaned_title, available).rstrip(". ") or "untitled"
     return f"{prefix}{cleaned_title}{suffix}"
+
+
+def _utf16_units(value: str) -> int:
+    return len(value.encode("utf-16-le")) // 2
+
+
+def _truncate_utf16(value: str, maximum_units: int) -> str:
+    units = 0
+    end = 0
+    for end, character in enumerate(value, start=1):
+        next_units = _utf16_units(character)
+        if units + next_units > maximum_units:
+            return value[: end - 1]
+        units += next_units
+    return value
 
 
 def find_published_note(config: AppConfig, video: VideoRecord) -> PublishedNote | None:
@@ -139,10 +154,21 @@ def publish_note(
     transcript: list[TranscriptSegment],
     ocr: list[OcrLine],
     generated_on: date,
+    *,
+    existing_relative_path: str | None = None,
 ) -> PublishedNote:
     content = render_note(video, card, transcript, ocr)
-    filename = safe_filename(generated_on, video.title, video.video_id)
-    path = config.notes_root / generated_on.strftime("%Y-%m") / filename
+    if existing_relative_path is None:
+        filename = safe_filename(generated_on, video.title, video.video_id)
+        path = config.notes_root / generated_on.strftime("%Y-%m") / filename
+    else:
+        relative = _index_note_path(config, existing_relative_path)
+        video_id = _validated_video_id(video.video_id)
+        digest = hashlib.sha256(video_id.encode("ascii")).hexdigest()[:10]
+        expected_suffix = f"-{digest}-{video_id[-6:]}.md"
+        if relative is None or not relative.name.endswith(expected_suffix):
+            raise ValueError("existing note path does not match the selected video")
+        path = config.vault_root.joinpath(*relative.parts)
     _atomic_write(config.vault_root, path, content)
     relative_path = path.relative_to(config.vault_root).as_posix()
     return PublishedNote(path, relative_path, hashlib.sha256(content.encode("utf-8")).hexdigest())

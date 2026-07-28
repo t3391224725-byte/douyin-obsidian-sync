@@ -16,7 +16,7 @@ from douyin_obsidian.config import AppConfig
 from douyin_obsidian.media import UnsupportedContent, download_media, extract_audio, extract_frames, resolve_media_url
 from douyin_obsidian.logging_utils import configure_logging
 from douyin_obsidian.models import ProcessResult, RunSummary, VideoRecord, VideoStatus
-from douyin_obsidian.ocr import LocalOcr
+from douyin_obsidian.ocr import LocalOcr, rapidocr_model_params
 from douyin_obsidian.publisher import find_published_note, publish_note, rebuild_index
 from douyin_obsidian.state import StateStore
 from douyin_obsidian.summarizer import OllamaSummarizer
@@ -53,7 +53,11 @@ def process_one(config: AppConfig, services: Services, session: Any, record: Vid
     target = config.temp_dir / record.video_id
     logger = __import__("logging").getLogger("douyin_obsidian")
     try:
-        existing = _invoke_optional(services.publisher, "find_published", record)
+        existing = (
+            _invoke_optional(services.publisher, "find_published", record)
+            if record.note_path is None
+            else None
+        )
         if existing is not None:
             services.state.mark_completed(record.video_id, existing.relative_path, existing.content_hash)
             logger.info("stage=reconcile video=%s status=completed", record.video_id[-6:])
@@ -88,6 +92,8 @@ def _invoke_optional(service: Any, name: str, *args: Any) -> Any:
 
 
 def _real_services(config: AppConfig) -> Services:
+    rapidocr_model_params(config.models_dir)
+
     def collect(session: BrowserSession, limit: int) -> Any:
         page = session.context.pages[0] if session.context.pages else session.context.new_page()
         return collect_recent(page, config.collection_url, limit)
@@ -108,7 +114,15 @@ def _real_services(config: AppConfig) -> Services:
     class Publisher:
         @staticmethod
         def publish(record: VideoRecord, card: Any, transcript: Any, lines: Any) -> Any:
-            return publish_note(config, record, card, transcript, lines, date.today())
+            return publish_note(
+                config,
+                record,
+                card,
+                transcript,
+                lines,
+                date.today(),
+                existing_relative_path=record.note_path,
+            )
 
         @staticmethod
         def find_published(record: VideoRecord) -> Any:
@@ -153,6 +167,7 @@ def run_once(config: AppConfig, services: Services | None = None, discovery_limi
             completed=sum(item.status is VideoStatus.COMPLETED for item in results),
             skipped=sum(item.status is VideoStatus.SKIPPED for item in results),
             failed_this_run=sum(item.status in {VideoStatus.PENDING, VideoStatus.FAILED} for item in results),
+            pending=services.state.pending_count(config.max_attempts),
         )
     finally:
         if session is not None:

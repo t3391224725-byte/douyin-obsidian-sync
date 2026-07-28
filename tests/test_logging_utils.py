@@ -15,6 +15,17 @@ def test_log_file_redacts_secret_values(tmp_path):
     assert "xyz" not in text
 
 
+def test_log_file_redacts_complete_cookie_and_authorization_header_values(tmp_path):
+    logger = configure_logging(tmp_path, retention_days=2)
+    logger.warning(
+        "Cookie: a=1; b=two, c=three\nAuthorization: Basic dXNlcjpwYXNz=="
+    )
+    text = (tmp_path / "sync.log").read_text(encoding="utf-8")
+    for secret in ("a=1", "b=two", "c=three", "dXNlcjpwYXNz"):
+        assert secret not in text
+    assert text.count("[REDACTED]") >= 2
+
+
 def test_logs_redact_urls_and_local_paths(tmp_path):
     logger = configure_logging(tmp_path, retention_days=2)
     logger.warning("https://example.test/media?q=secret C:\\Users\\secret\\file \\server\\share\\x file:///C:/private")

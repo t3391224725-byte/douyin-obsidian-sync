@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from dataclasses import replace
 from pathlib import Path
 
 from douyin_obsidian.config import AppConfig
@@ -30,6 +31,7 @@ class State:
     def mark_skipped(self, *args): self.calls.append("skipped")
     def mark_failure(self, *args): self.calls.append("failed")
     def completed_notes(self): self.calls.append("notes"); return []
+    def pending_count(self, attempts): self.calls.append("pending_count"); return 17
 
 
 class Session:
@@ -62,8 +64,23 @@ def test_success_processes_serially_cleans_temp_and_rebuilds_index(tmp_path):
     summary = run_once(settings, service_bundle(state, events), discovery_limit=1, process_limit=1)
     assert events == ["collect", "media", "transcribe", "ocr", "summarize", "publish", "index"]
     assert not (settings.temp_dir / "123").exists()
-    assert state.calls[-2:] == ["completed", "notes"]
+    assert state.calls[-3:] == ["completed", "notes", "pending_count"]
     assert summary.completed == 1
+    assert summary.pending == 17
+
+
+def test_requeued_completed_record_bypasses_reconciliation_and_regenerates(tmp_path):
+    settings = config(tmp_path); state = State(); events = []
+    item = replace(record(), note_path="notes/existing.md", content_hash="old-hash")
+    services = service_bundle(state, events)
+    services.publisher.find_published = lambda _: (_ for _ in ()).throw(
+        AssertionError("requeued records must not reconcile the old note")
+    )
+
+    result = process_one(settings, services, Session(), item)
+
+    assert result.status is VideoStatus.COMPLETED
+    assert "media" in events and "publish" in events
 
 
 def test_unsupported_content_is_skipped_and_cleaned(tmp_path):
@@ -133,11 +150,31 @@ def test_real_adapter_ocr_signature_receives_interval(tmp_path, monkeypatch):
     class Summarizer:
         def summarize(self, title, transcript, lines): return object()
     monkeypatch.setattr(pipeline, "LocalOcr", lambda _: Ocr())
+    monkeypatch.setattr(pipeline, "rapidocr_model_params", lambda _: {})
     monkeypatch.setattr(pipeline, "LocalTranscriber", lambda _: Transcriber())
     monkeypatch.setattr(pipeline, "OllamaSummarizer", lambda _: Summarizer())
     services = pipeline._real_services(settings)
     services = Services(state, services.browser_factory, services.collector, service_bundle(state, events).media, services.transcriber, services.ocr, services.summarizer, service_bundle(state, events).publisher)
     assert process_one(settings, services, Session(), record()).status is VideoStatus.COMPLETED
+
+
+def test_real_services_fail_before_run_when_rapidocr_models_are_missing(
+    tmp_path, monkeypatch
+):
+    import douyin_obsidian.pipeline as pipeline
+
+    settings = config(tmp_path)
+    browser_opened = False
+
+    def forbidden_browser(*args, **kwargs):
+        nonlocal browser_opened
+        browser_opened = True
+        raise AssertionError("browser must not open")
+
+    monkeypatch.setattr(pipeline.BrowserSession, "open", forbidden_browser)
+    with __import__("pytest").raises(FileNotFoundError, match="RapidOCR"):
+        pipeline.run_once(settings)
+    assert not browser_opened
 
 
 def test_existing_published_note_reconciles_without_media_after_crash(tmp_path):

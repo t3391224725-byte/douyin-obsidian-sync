@@ -95,11 +95,37 @@ def test_safe_filename_removes_control_and_format_characters() -> None:
     assert "\u202e" not in name and "\x85" not in name and "\u200f" not in name
 
 
+def test_safe_filename_is_bounded_by_windows_utf16_units_with_astral_text() -> None:
+    name = safe_filename(date(2026, 7, 28), "😀" * 500, "123456789")
+    assert len(name.encode("utf-16-le")) // 2 < 180
+    assert name.endswith("-456789.md")
+
+
 def test_find_published_note_uses_full_id_digest_and_validates_layout(tmp_path: Path) -> None:
     config = config_for(tmp_path / "vault")
     note = publish_note(config, video(), card(), transcript(), ocr(), date(2026, 7, 28))
     found = find_published_note(config, replace(video(title="renamed"), status=VideoStatus.PROCESSING))
     assert found == note
+
+
+def test_regeneration_atomically_reuses_existing_safe_note_path(tmp_path: Path) -> None:
+    config = config_for(tmp_path / "vault")
+    original = publish_note(config, video(), card(), transcript(), ocr(), date(2026, 7, 28))
+    updated = card().model_copy(update={"overview": "updated overview"})
+
+    regenerated = publish_note(
+        config,
+        replace(video(title="renamed"), note_path=original.relative_path),
+        updated,
+        transcript(),
+        ocr(),
+        date(2026, 7, 29),
+        existing_relative_path=original.relative_path,
+    )
+
+    assert regenerated.path == original.path
+    assert "updated overview" in original.path.read_text(encoding="utf-8")
+    assert len(list(config.notes_root.rglob("*.md"))) == 1
 
 
 def test_find_published_note_ignores_matching_suffix_with_wrong_canonical_link(tmp_path: Path) -> None:

@@ -8,8 +8,9 @@ from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 
 
+_HEADER_SECRET = re.compile(r"(?im)\b(cookie|authorization)\b\s*[:=]\s*[^\r\n]*")
 _SECRET = re.compile(
-    r"(?i)\b(cookie|authorization|token|sessionid|sid_guard)\b\s*[:=]\s*(?:Bearer\s+)?([^\s;,]+)"
+    r"(?i)\b(token|sessionid|sid_guard)\b\s*[:=]\s*(?:Bearer\s+)?([^\s;,]+)"
 )
 _URL = re.compile(r"(?i)\b(?:https?|file)://[^\s]+")
 _WINDOWS_PATH = re.compile(r"(?i)(?:[a-z]:\\|\\+)[^\s,;]+")
@@ -18,7 +19,10 @@ _WINDOWS_PATH = re.compile(r"(?i)(?:[a-z]:\\|\\+)[^\s,;]+")
 class _RedactFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         message = record.getMessage()
-        redacted = _SECRET.sub(lambda match: f"{match.group(1)}=[REDACTED]", message)
+        redacted = _HEADER_SECRET.sub(
+            lambda match: f"{match.group(1)}=[REDACTED]", message
+        )
+        redacted = _SECRET.sub(lambda match: f"{match.group(1)}=[REDACTED]", redacted)
         redacted = _URL.sub("[REDACTED_URL]", redacted)
         record.msg = _WINDOWS_PATH.sub("[REDACTED_PATH]", redacted)
         record.args = ()

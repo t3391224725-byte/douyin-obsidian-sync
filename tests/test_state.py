@@ -110,3 +110,32 @@ def test_completed_notes_breaks_equal_sorting_keys_by_video_id(tmp_path: Path) -
         store.mark_completed(item.video_id, f"notes/{item.video_id}.md", "sha256:a")
 
     assert [item.video_id for item in store.completed_notes()] == ["a", "z"]
+
+
+def test_requeue_completed_is_atomic_selected_and_preserves_note_identity(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    store.upsert_discovered([video(1), video(2)])
+    store.claim_batch(set(), limit=2, max_attempts=3)
+    store.mark_completed("1", "notes/one.md", "sha256:one")
+    store.mark_completed("2", "notes/two.md", "sha256:two")
+
+    assert store.requeue_completed(["1"]) == 1
+    [record] = store.claim_batch(set(), limit=1, max_attempts=3)
+    assert record.video_id == "1"
+    assert record.note_path == "notes/one.md"
+    assert record.content_hash == "sha256:one"
+    assert record.attempts == 0
+
+
+def test_requeue_completed_rejects_unknown_or_noncompleted_without_partial_update(
+    tmp_path: Path,
+) -> None:
+    store = make_store(tmp_path)
+    store.upsert_discovered([video(1), video(2)])
+    store.claim_batch(set(), limit=1, max_attempts=3)
+    store.mark_completed("1", "notes/one.md", "sha256:one")
+
+    with pytest.raises(ValueError, match="completed"):
+        store.requeue_completed(["1", "2", "999"])
+
+    assert [item.video_id for item in store.completed_notes()] == ["1"]

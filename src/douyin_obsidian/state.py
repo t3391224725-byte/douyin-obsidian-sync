@@ -156,6 +156,51 @@ class StateStore:
         connection.close()
         return [self._record(row) for row in rows]
 
+    def requeue_completed(self, video_ids: list[str]) -> int:
+        """Atomically requeue selected completed rows while retaining their note identity."""
+        selected = list(dict.fromkeys(video_ids))
+        if not selected or any(
+            not value
+            or len(value) > 128
+            or not value.isascii()
+            or not value.isdigit()
+            for value in selected
+        ):
+            raise ValueError("at least one bounded video id is required")
+        placeholders = ", ".join("?" for _ in selected)
+        with sqlite3.connect(self.path) as connection:
+            connection.row_factory = sqlite3.Row
+            connection.execute("BEGIN IMMEDIATE")
+            rows = connection.execute(
+                f"SELECT video_id, status, note_path FROM videos WHERE video_id IN ({placeholders})",
+                selected,
+            ).fetchall()
+            by_id = {str(row["video_id"]): row for row in rows}
+            if any(
+                video_id not in by_id
+                or by_id[video_id]["status"] != VideoStatus.COMPLETED.value
+                or not by_id[video_id]["note_path"]
+                for video_id in selected
+            ):
+                raise ValueError("every selected video must be completed with a published note")
+            cursor = connection.execute(
+                f"""
+                UPDATE videos
+                SET status = ?, attempts = 0, last_error = NULL
+                WHERE video_id IN ({placeholders})
+                """,
+                (VideoStatus.PENDING.value, *selected),
+            )
+            return cursor.rowcount
+
+    def pending_count(self, max_attempts: int) -> int:
+        with sqlite3.connect(self.path) as connection:
+            row = connection.execute(
+                "SELECT COUNT(*) FROM videos WHERE status = ? AND attempts < ?",
+                (VideoStatus.PENDING.value, max_attempts),
+            ).fetchone()
+        return int(row[0]) if row is not None else 0
+
     @staticmethod
     def _record(row: sqlite3.Row, status: VideoStatus | None = None) -> VideoRecord:
         first_seen = datetime.fromisoformat(row["first_seen"])

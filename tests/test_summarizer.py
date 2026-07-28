@@ -7,6 +7,8 @@ from pydantic import ValidationError
 
 from douyin_obsidian.models import OcrLine, TranscriptSegment
 from douyin_obsidian.summarizer import (
+    GroundedPoint,
+    KnowledgeCard,
     SOURCE_WARNING,
     MalformedOutput,
     OllamaSummarizer,
@@ -18,13 +20,26 @@ from douyin_obsidian.summarizer import (
 AUTHOR_PREFIX = "视频作者认为："
 
 
+def _selection(**changes: object) -> dict[str, object]:
+    selection: dict[str, object] = {
+        "overview_evidence_ids": [0],
+        "key_point_evidence_ids": [0],
+        "fact_evidence_ids": [],
+        "action_evidence_ids": [],
+        "concept_evidence_ids": [],
+        "source_warning": SOURCE_WARNING,
+    }
+    selection.update(changes)
+    return selection
+
+
 def _draft(**changes: object) -> dict[str, object]:
     card: dict[str, object] = {
-        "overview": "Heating changes steel phases.",
-        "key_points": [{"text": "heating changes phases", "evidence_id": 0}],
-        "facts": [],
-        "actions": ["record temperature"],
-        "concepts": ["phase change"],
+        "overview_evidence_ids": [0],
+        "key_point_evidence_ids": [0],
+        "fact_evidence_ids": [],
+        "action_evidence_ids": [],
+        "concept_evidence_ids": [],
         "source_warning": SOURCE_WARNING,
     }
     card.update(changes)
@@ -40,6 +55,117 @@ def _inputs() -> tuple[list[TranscriptSegment], list[OcrLine]]:
 
 def _summarizer(handler: httpx.MockTransport) -> OllamaSummarizer:
     return OllamaSummarizer("http://127.0.0.1:11434", transport=handler)
+
+
+def test_summarizer_publishes_only_exact_selected_evidence_text() -> None:
+    transcript, ocr = _inputs()
+    response = _selection(
+        overview_evidence_ids=[0, 1],
+        key_point_evidence_ids=[0],
+        fact_evidence_ids=[1],
+        action_evidence_ids=[0],
+        concept_evidence_ids=[1],
+    )
+    card = _summarizer(
+        httpx.MockTransport(
+            lambda _: httpx.Response(
+                200, json={"message": {"content": json.dumps(response)}}
+            )
+        )
+    ).summarize("title", transcript, ocr)
+
+    source = {transcript[0].text, ocr[0].text}
+    assert card.overview == f"{transcript[0].text}\n{ocr[0].text}"
+    assert card.key_points[0].text == f"{AUTHOR_PREFIX}{transcript[0].text}"
+    assert card.facts[0].text == ocr[0].text
+    assert card.actions == [transcript[0].text]
+    assert card.concepts == [ocr[0].text]
+    assert card.key_points[0].evidence in source
+    assert card.facts[0].evidence in source
+
+
+def test_summarizer_repair_instruction_can_never_become_publishable_text() -> None:
+    calls = 0
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        content = (
+            _draft(overview="上一次输出无效。请只返回 JSON")
+            if calls == 1
+            else _selection()
+        )
+        return httpx.Response(
+            200, json={"message": {"content": json.dumps(content, ensure_ascii=False)}}
+        )
+
+    transcript, ocr = _inputs()
+    card = _summarizer(httpx.MockTransport(handler)).summarize(
+        "title", transcript, ocr
+    )
+
+    assert calls == 2
+    assert "上一次输出无效" not in card.model_dump_json()
+    assert card.overview == transcript[0].text
+
+
+def test_summarizer_visibly_preserves_uncertainty_from_selected_evidence() -> None:
+    transcript = [TranscriptSegment(0, 1, "possibly 800 C", True)]
+    card = _summarizer(
+        httpx.MockTransport(
+            lambda _: httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "content": json.dumps(
+                            _selection(
+                                fact_evidence_ids=[0], action_evidence_ids=[0]
+                            )
+                        )
+                    }
+                },
+            )
+        )
+    ).summarize("title", transcript, [])
+
+    assert card.overview == "【不确定】possibly 800 C"
+    assert card.key_points[0].text == f"{AUTHOR_PREFIX}【不确定】possibly 800 C"
+    assert card.facts[0].text == "【不确定】possibly 800 C"
+    assert card.actions == ["【不确定】possibly 800 C"]
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "视频作者认为：claim",
+        "视频作者认为:claim",
+        "视频作者认为claim",
+        "视频作者认为：视频作者认为:claim",
+    ],
+)
+def test_author_attribution_prefix_is_normalized_exactly_once(variant: str) -> None:
+    assert OllamaSummarizer._attribute_key_point(variant) == f"{AUTHOR_PREFIX}claim"
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "视频作者认为：claim",
+        "视频作者认为:claim",
+        "视频作者认为claim",
+        "视频作者认为：视频作者认为:claim",
+    ],
+)
+def test_public_card_normalizes_author_attribution_exactly_once(variant: str) -> None:
+    card = KnowledgeCard(
+        overview="evidence",
+        key_points=[GroundedPoint(text=variant, evidence="evidence")],
+        facts=[],
+        actions=["视频未提出明确建议"],
+        concepts=[],
+        source_warning=SOURCE_WARNING,
+    )
+    assert card.key_points[0].text == f"{AUTHOR_PREFIX}claim"
 
 
 def test_summarizer_serializes_deterministic_evidence_ids() -> None:
@@ -66,21 +192,16 @@ def test_summarizer_serializes_deterministic_evidence_ids() -> None:
 
 
 def test_summarize_maps_ids_to_exact_source_text_and_attributes_points() -> None:
-    response = _draft(
-        key_points=[
-            {"text": "understand the principle", "evidence_id": 0},
-            {"text": f"{AUTHOR_PREFIX}already attributed", "evidence_id": 0},
-        ],
-        facts=[{"text": "the screen lists a formula", "evidence_id": 1}],
+    response = _selection(
+        key_point_evidence_ids=[0],
+        fact_evidence_ids=[1],
     )
     transcript, ocr = _inputs()
     card = _summarizer(httpx.MockTransport(lambda _: httpx.Response(200, json={"message": {"content": json.dumps(response)}}))).summarize("title", transcript, ocr)
 
-    assert card.key_points[0].text == f"{AUTHOR_PREFIX}understand the principle"
-    assert card.key_points[1].text == f"{AUTHOR_PREFIX}already attributed"
-    assert card.key_points[1].text.count(AUTHOR_PREFIX) == 1
+    assert card.key_points[0].text == f"{AUTHOR_PREFIX}{transcript[0].text}"
     assert card.key_points[0].evidence == transcript[0].text
-    assert card.facts[0].text == "the screen lists a formula"
+    assert card.facts[0].text == ocr[0].text
     assert card.facts[0].evidence == ocr[0].text
 
 
@@ -91,7 +212,7 @@ def test_summarizer_rejects_invalid_evidence_ids_after_one_repair(bad_id: object
     def handler(_: httpx.Request) -> httpx.Response:
         nonlocal calls
         calls += 1
-        return httpx.Response(200, json={"message": {"content": json.dumps(_draft(key_points=[{"text": "claim", **({} if bad_id is None else {"evidence_id": bad_id})}]))}})
+        return httpx.Response(200, json={"message": {"content": json.dumps(_selection(key_point_evidence_ids=[bad_id]))}})
 
     transcript, ocr = _inputs()
     with pytest.raises((ValidationError, UngroundedOutput, MalformedOutput)):
@@ -123,13 +244,13 @@ def test_summarize_sends_catalog_bound_draft_schema_without_proxy(monkeypatch: p
     transcript, ocr = _inputs()
     card = _summarizer(httpx.MockTransport(handler)).summarize("title", transcript, ocr)
     body = json.loads(requests[0].content)
-    point_schema = body["format"]["$defs"]["DraftGroundedPoint"]["properties"]["evidence_id"]
+    point_schema = body["format"]["properties"]["key_point_evidence_ids"]["items"]
     assert card.source_warning == SOURCE_WARNING
     assert str(requests[0].url) == "http://127.0.0.1:11434/api/chat"
     assert body["model"] == "qwen3:4b-instruct"
     assert body["stream"] is False
     assert body["options"] == {"temperature": 0, "seed": 7}
-    assert point_schema == {"type": "integer", "minimum": 0, "maximum": 1, "title": "Evidence Id"}
+    assert point_schema == {"type": "integer", "minimum": 0, "maximum": 1}
 
 
 def test_summarize_prompt_requires_catalog_ids_without_copied_evidence() -> None:
@@ -155,8 +276,6 @@ def test_summarizer_rejects_blank_draft_point_text_after_one_repair(point_type: 
         nonlocal calls
         calls += 1
         changes: dict[str, object] = {point_type: [{"text": " \t ", "evidence_id": 0}]}
-        if point_type == "facts":
-            changes["key_points"] = _draft()["key_points"]
         return httpx.Response(200, json={"message": {"content": json.dumps(_draft(**changes))}})
 
     transcript, ocr = _inputs()

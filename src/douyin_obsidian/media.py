@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import time
 import asyncio
+import ipaddress
 import threading
 from dataclasses import dataclass
 from uuid import uuid4
@@ -24,6 +25,15 @@ MEDIA_RESPONSE_WAIT_MS = 20_000
 FFMPEG_TIMEOUT_SECONDS = 300
 MAX_REDIRECT_HOPS = 3
 DOWNLOAD_TOTAL_TIMEOUT_SECONDS = 120.0
+_APPROVED_MEDIA_HOST_SUFFIXES = (
+    "douyinvod.com",
+    "douyinpic.com",
+    "bytecdn.cn",
+    "byteimg.com",
+    "ibyteimg.com",
+    "zjcdn.com",
+    "snssdk.com",
+)
 
 
 @dataclass(frozen=True)
@@ -97,13 +107,16 @@ def resolve_media_url(page: Any, video: DiscoveredVideo) -> MediaSource:
     def capture(response: Any) -> None:
         url = str(getattr(response, "url", ""))
         resource_type = getattr(getattr(response, "request", None), "resource_type", "")
+        try:
+            approved_url = _require_approved_media_url(url)
+        except MediaUnavailable:
+            return
         if (
             getattr(response, "ok", False)
             and resource_type == "media"
-            and url.startswith("https://")
-            and is_video_response(url, _response_content_type(response))
+            and is_video_response(approved_url, _response_content_type(response))
         ):
-            candidates.append(MediaSource(url, _safe_source_headers(getattr(response.request, "headers", {}))))
+            candidates.append(MediaSource(approved_url, _safe_source_headers(getattr(response.request, "headers", {}))))
 
     page.on("response", capture)
     deadline = time.monotonic() + MEDIA_RESPONSE_WAIT_MS / 1_000
@@ -143,17 +156,46 @@ def _header(headers: Any, name: str) -> str | None:
     return None
 
 
-def _require_https(url: str) -> str:
-    if urlparse(url).scheme.lower() != "https":
-        raise MediaUnavailable("media URL must use HTTPS")
+def _require_approved_media_url(url: str) -> str:
+    parsed = urlparse(url)
+    if (
+        parsed.scheme.lower() != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.fragment
+    ):
+        raise MediaUnavailable("media URL must be an approved HTTPS URL")
+    try:
+        port = parsed.port
+    except ValueError as error:
+        raise MediaUnavailable("media URL port is invalid") from error
+    if port not in (None, 443):
+        raise MediaUnavailable("media URL must use the HTTPS port")
+    hostname = parsed.hostname.rstrip(".").lower()
+    try:
+        ipaddress.ip_address(hostname)
+    except ValueError:
+        pass
+    else:
+        raise MediaUnavailable("media URL must not use an IP address")
+    if not any(
+        hostname == suffix or hostname.endswith(f".{suffix}")
+        for suffix in _APPROVED_MEDIA_HOST_SUFFIXES
+    ):
+        raise MediaUnavailable("media URL host is not approved")
     return url
+
+
+def _require_https(url: str) -> str:
+    return _require_approved_media_url(url)
 
 
 def _redirect_target(current_url: str, headers: Any) -> str:
     location = _header(headers, "location")
     if not location:
         raise MediaUnavailable("redirect response did not include a location")
-    return _require_https(urljoin(current_url, location))
+    return _require_approved_media_url(urljoin(current_url, location))
 
 
 def _check_deadline(deadline: float) -> None:
@@ -167,7 +209,7 @@ def _response_status(response: Any) -> int:
 
 
 def _preflight_url(request_context: Any, url: str, deadline: float) -> str:
-    current_url = _require_https(url)
+    current_url = _require_approved_media_url(url)
     for _ in range(MAX_REDIRECT_HOPS + 1):
         _check_deadline(deadline)
         try:
@@ -227,9 +269,12 @@ async def _download_media_async(
     current_url = source.url
     try:
         async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
-            async with httpx.AsyncClient(follow_redirects=False, timeout=20.0) as client:
+            async with httpx.AsyncClient(
+                follow_redirects=False, timeout=20.0, trust_env=False
+            ) as client:
                 for _ in range(MAX_REDIRECT_HOPS + 1):
                     _check_deadline(deadline)
+                    current_url = _require_approved_media_url(current_url)
                     cookies = _target_cookies(cookie_snapshot, current_url)
                     async with client.stream(
                         "GET",

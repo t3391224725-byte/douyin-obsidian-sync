@@ -8,8 +8,30 @@ from typing import Any
 from douyin_obsidian.models import OcrLine
 
 
+_RAPIDOCR_MODEL_FILES = {
+    "Det.model_path": "PP-OCRv6_det_small.onnx",
+    "Cls.model_path": "ch_ppocr_mobile_v2.0_cls_mobile.onnx",
+    "Rec.model_path": "PP-OCRv6_rec_small.onnx",
+}
+
+
 class MalformedOcrOutput(ValueError):
     """Raised when RapidOCR returns incompatible text and confidence data."""
+
+
+def rapidocr_model_params(models_dir: Path) -> dict[str, str]:
+    """Resolve all RapidOCR files locally; never delegate missing files to its downloader."""
+    root = models_dir / "rapidocr"
+    paths = {key: root / filename for key, filename in _RAPIDOCR_MODEL_FILES.items()}
+    missing = [path.name for path in paths.values() if not path.is_file() or path.stat().st_size <= 0]
+    if missing:
+        raise FileNotFoundError(
+            "RapidOCR local model files are missing: " + ", ".join(sorted(missing))
+        )
+    return {
+        "Global.model_root_dir": str(root),
+        **{key: str(path) for key, path in paths.items()},
+    }
 
 
 def _normalize_whitespace(value: str) -> str:
@@ -51,11 +73,10 @@ class LocalOcr:
             else:
                 if self._models_dir is None:
                     raise ValueError("models_dir is required when no OCR engine_factory is provided")
+                params = rapidocr_model_params(self._models_dir)
                 from rapidocr import RapidOCR
 
-                self._engine = RapidOCR(
-                    params={"Global.model_root_dir": str(self._models_dir / "rapidocr")}
-                )
+                self._engine = RapidOCR(params=params)
         return self._engine
 
     def extract(self, frames: list[Path], interval_seconds: int) -> list[OcrLine]:
