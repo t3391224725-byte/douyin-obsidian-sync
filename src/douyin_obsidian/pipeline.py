@@ -74,6 +74,19 @@ def process_one(config: AppConfig, services: Services, session: Any, record: Vid
         logger.info("stage=publish video=%s status=completed", record.video_id[-6:])
         return ProcessResult(record.video_id, VideoStatus.COMPLETED, note, None)
     except UnsupportedContent as error:
+        if record.note_path is not None and record.content_hash is not None:
+            services.state.restore_published_after_regeneration_failure(
+                record.video_id, str(error)
+            )
+            logger.info(
+                "stage=process video=%s status=regeneration_preserved",
+                record.video_id[-6:],
+            )
+            # The published row stays completed for the index and remains
+            # explicitly retryable, while this invocation reports a failure.
+            return ProcessResult(
+                record.video_id, VideoStatus.PENDING, None, str(error)
+            )
         services.state.mark_skipped(record.video_id, str(error))
         logger.info("stage=process video=%s status=skipped", record.video_id[-6:])
         return ProcessResult(record.video_id, VideoStatus.SKIPPED, None, str(error))

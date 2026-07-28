@@ -157,3 +157,42 @@ def test_claim_completed_for_regeneration_atomically_claims_exact_ids_only(
     assert selected[0].note_path == "notes/eight.md"
     remaining = store.claim_batch({"1", "2"}, limit=10, max_attempts=3)
     assert {item.video_id for item in remaining} == {"1", "2"}
+
+
+def test_interrupted_regeneration_can_be_reclaimed_by_the_same_exact_ids(
+    tmp_path: Path,
+) -> None:
+    store = make_store(tmp_path)
+    store.upsert_discovered([video(9), video(2), video(1)])
+    [published] = store.claim_batch({"9"}, limit=1, max_attempts=3)
+    store.mark_completed(
+        published.video_id, "notes/nine.md", "sha256:nine"
+    )
+    [first_claim] = store.claim_completed_for_regeneration(["9"], max_attempts=3)
+    assert first_claim.status is VideoStatus.PROCESSING
+
+    [recovered] = store.claim_completed_for_regeneration(["9"], max_attempts=3)
+
+    assert recovered.status is VideoStatus.PROCESSING
+    assert recovered.note_path == "notes/nine.md"
+    assert recovered.content_hash == "sha256:nine"
+    unrelated = store.claim_batch({"1", "2"}, limit=10, max_attempts=3)
+    assert {item.video_id for item in unrelated} == {"1", "2"}
+
+
+def test_restore_published_after_regeneration_failure_preserves_metadata(
+    tmp_path: Path,
+) -> None:
+    store = make_store(tmp_path)
+    store.upsert_discovered([video(9)])
+    [record] = store.claim_batch({"9"}, limit=1, max_attempts=3)
+    store.mark_completed(record.video_id, "notes/nine.md", "sha256:nine")
+    store.claim_completed_for_regeneration(["9"], max_attempts=3)
+
+    store.restore_published_after_regeneration_failure("9", "unsupported")
+
+    [preserved] = store.completed_notes()
+    assert preserved.status is VideoStatus.COMPLETED
+    assert preserved.note_path == "notes/nine.md"
+    assert preserved.content_hash == "sha256:nine"
+    assert preserved.last_error == "unsupported"

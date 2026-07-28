@@ -85,9 +85,13 @@ active returns without processing another batch.
 To regenerate only selected completed notes, use the exact locked regeneration
 command with up to 20 numeric Douyin video IDs. It acquires the same `run.lock` as
 the nightly job, atomically claims only those IDs, performs no discovery, and
-atomically replaces each existing safe note path after successful processing. A
-failed regeneration leaves the old note file in place and can be retried with the
-same command:
+atomically replaces each existing safe note path after successful processing. An
+unsupported regeneration of an already-published video keeps the old note, hash,
+and completed-index entry in place; other failed regenerations also leave the old
+note file in place. Both can be retried with the same command. If Windows or the
+process stops after the selected rows are claimed, the same command reclaims
+exactly those selected IDs on the next run; it does not discover or consume backlog
+rows:
 
 ```powershell
 uv run --locked python -m douyin_obsidian regenerate 1234567890123456789 9876543210987654321

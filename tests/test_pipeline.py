@@ -137,6 +137,111 @@ def test_run_selected_lock_contention_does_not_mutate_regeneration_state(
     assert state.calls == []
 
 
+def test_run_selected_recovers_crash_after_claim_without_touching_backlog(tmp_path):
+    from douyin_obsidian.state import StateStore
+
+    settings = config(tmp_path)
+    state = StateStore(settings.database_path)
+    state.initialize()
+    state.upsert_discovered(
+        [
+            DiscoveredVideo("999", "new", "https://www.douyin.com/video/999"),
+            DiscoveredVideo("123", "selected", "https://www.douyin.com/video/123"),
+            DiscoveredVideo("111", "backlog", "https://www.douyin.com/video/111"),
+        ]
+    )
+    [published] = state.claim_batch({"123"}, limit=1, max_attempts=3)
+    state.mark_completed(published.video_id, "notes/existing.md", "old-hash")
+    state.claim_completed_for_regeneration(["123"], max_attempts=3)
+    events: list[str] = []
+    services = replace(
+        service_bundle(state, events),
+        collector=lambda *args: (_ for _ in ()).throw(
+            AssertionError("recovery must not discover")
+        ),
+    )
+
+    summary = run_selected(settings, ["123"], services)
+
+    assert summary.completed == 1 and summary.claimed == 1
+    assert events == ["media", "transcribe", "ocr", "summarize", "publish", "index"]
+    unrelated = state.claim_batch({"999"}, limit=10, max_attempts=3)
+    assert {item.video_id for item in unrelated} == {"111", "999"}
+
+
+def test_regeneration_unsupported_preserves_old_index_until_same_command_succeeds(
+    tmp_path,
+):
+    from douyin_obsidian.state import StateStore
+
+    settings = config(tmp_path)
+    state = StateStore(settings.database_path)
+    state.initialize()
+    state.upsert_discovered(
+        [
+            DiscoveredVideo("123", "selected", "https://www.douyin.com/video/123"),
+            DiscoveredVideo("111", "backlog", "https://www.douyin.com/video/111"),
+        ]
+    )
+    [published] = state.claim_batch({"123"}, limit=1, max_attempts=3)
+    old_path = "抖音收藏/视频笔记/2026-07/existing.md"
+    note_file = settings.vault_root / Path(*old_path.split("/"))
+    note_file.parent.mkdir(parents=True)
+    note_file.write_text("old note", encoding="utf-8")
+    state.mark_completed(published.video_id, old_path, "old-hash")
+    media_calls = 0
+    index_snapshots: list[list[tuple[str, str | None, str | None]]] = []
+
+    def media(session, item, directory):
+        nonlocal media_calls
+        media_calls += 1
+        (directory / "temp.bin").write_text("x")
+        if media_calls == 1:
+            raise UnsupportedContent("deleted after publication")
+        return directory / "audio.wav", [directory / "frame.jpg"]
+
+    class Publisher:
+        def publish(self, item, card, transcript, lines):
+            note_file.write_text("new note", encoding="utf-8")
+            return PublishedNote(note_file, old_path, "new-hash")
+
+        def rebuild_index(self, completed):
+            index_snapshots.append(
+                [
+                    (item.video_id, item.note_path, item.content_hash)
+                    for item in completed
+                ]
+            )
+
+    services = Services(
+        state,
+        lambda _: Session(),
+        lambda *args: (_ for _ in ()).throw(AssertionError("must not discover")),
+        media,
+        lambda audio: [],
+        lambda frames, interval: [],
+        lambda title, transcript, lines: object(),
+        Publisher(),
+    )
+
+    first = run_selected(settings, ["123"], services)
+    [preserved] = state.completed_notes()
+    assert note_file.read_text(encoding="utf-8") == "old note"
+    second = run_selected(settings, ["123"], services)
+    [replaced] = state.completed_notes()
+
+    assert first.completed == 0 and first.failed_this_run == 1
+    assert preserved.note_path == old_path and preserved.content_hash == "old-hash"
+    assert index_snapshots[0] == [("123", old_path, "old-hash")]
+    assert second.completed == 1 and second.failed_this_run == 0
+    assert replaced.note_path == old_path and replaced.content_hash == "new-hash"
+    assert index_snapshots[1] == [("123", old_path, "new-hash")]
+    assert note_file.read_text(encoding="utf-8") == "new note"
+    assert media_calls == 2
+    [unrelated] = state.claim_batch({"111"}, limit=10, max_attempts=3)
+    assert unrelated.video_id == "111"
+
+
 def test_unsupported_content_is_skipped_and_cleaned(tmp_path):
     settings = config(tmp_path); state = State(); events = []
     result = process_one(settings, service_bundle(state, events, fail="media"), Session(), record())

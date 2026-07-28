@@ -187,6 +187,7 @@ class StateStore:
                     VideoStatus.COMPLETED.value,
                     VideoStatus.PENDING.value,
                     VideoStatus.FAILED.value,
+                    VideoStatus.PROCESSING.value,
                 }
                 or not by_id[video_id]["note_path"]
                 or not by_id[video_id]["content_hash"]
@@ -207,6 +208,28 @@ class StateStore:
             ).fetchall()
             claimed_by_id = {str(row["video_id"]): row for row in claimed}
         return [self._record(claimed_by_id[video_id]) for video_id in selected]
+
+    def restore_published_after_regeneration_failure(
+        self, video_id: str, error: str
+    ) -> None:
+        """Restore a claimed published row without changing its note metadata."""
+        with sqlite3.connect(self.path) as connection:
+            row = connection.execute(
+                "SELECT note_path, content_hash FROM videos WHERE video_id = ?",
+                (video_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(video_id)
+            if not row[0] or not row[1]:
+                raise ValueError("video does not have a published note to restore")
+            connection.execute(
+                """
+                UPDATE videos
+                SET status = ?, attempts = 0, last_error = ?
+                WHERE video_id = ?
+                """,
+                (VideoStatus.COMPLETED.value, error[:500], video_id),
+            )
 
     def pending_count(self, max_attempts: int) -> int:
         with sqlite3.connect(self.path) as connection:
