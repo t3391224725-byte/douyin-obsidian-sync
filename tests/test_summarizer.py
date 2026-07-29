@@ -6,7 +6,13 @@ import pytest
 from pydantic import ValidationError
 
 from douyin_obsidian.models import OcrLine, TranscriptSegment
-from douyin_obsidian.study_note import StudyNote, attributed_key_point
+from douyin_obsidian.study_note import (
+    ACTIONS_ABSENT,
+    CONCLUSION_ABSENT,
+    CORE_PROBLEM_ABSENT,
+    StudyNote,
+    attributed_key_point,
+)
 from douyin_obsidian.summarizer import (
     GroundedPoint,
     KnowledgeCard,
@@ -138,6 +144,18 @@ def test_rewriter_rejects_an_action_bound_to_key_point_only_evidence() -> None:
     assert note.actions == []
 
 
+def test_selected_action_requires_grounded_draft_action() -> None:
+    selected = selection(action_evidence_ids=[1])
+    invalid = rewritten(actions=[])
+
+    note, request_count = summarize_with_responses(selected, invalid, invalid)
+
+    assert request_count == 3
+    assert note.mode == "extractive"
+    assert [item.text for item in note.actions] == [_inputs()[0][1].text]
+    assert ACTIONS_ABSENT not in [item.text for item in note.actions]
+
+
 def test_absent_sections_are_program_owned() -> None:
     no_optional = selection(
         core_problem_evidence_ids=[],
@@ -149,6 +167,45 @@ def test_absent_sections_are_program_owned() -> None:
     assert note.core_problem is None
     assert note.conclusion is None
     assert note.actions == []
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        rewritten(
+            core_problem={"text": CORE_PROBLEM_ABSENT, "evidence_ids": [0]}
+        ),
+        rewritten(
+            conclusion={
+                "text": "视频未明确给\u200b出结论。",
+                "evidence_ids": [1],
+            }
+        ),
+        rewritten(
+            actions=[
+                {
+                    "text": "视频未给出明确建\u2060议。",
+                    "evidence_ids": [1],
+                }
+            ]
+        ),
+        rewritten(
+            conclusion={"text": CONCLUSION_ABSENT[:-1] + "︒", "evidence_ids": [1]}
+        ),
+    ],
+    ids=["exact", "zero-width-space", "word-joiner", "compatibility-form"],
+)
+def test_reserved_absence_prose_repairs_then_uses_extractive_fallback(
+    invalid: dict[str, object],
+) -> None:
+    selected = selection(
+        action_evidence_ids=[1] if invalid.get("actions") else []
+    )
+
+    note, calls = summarize_with_responses(selected, invalid, invalid)
+
+    assert calls == 3
+    assert note.mode == "extractive"
 
 
 def test_present_nullable_section_requires_a_grounded_item() -> None:

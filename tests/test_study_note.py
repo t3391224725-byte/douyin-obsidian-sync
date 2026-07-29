@@ -7,14 +7,20 @@ from douyin_obsidian.study_note import (
     EvidenceEntry,
     GroundedSummaryItem,
     StudyNote,
+    attributed_key_point,
 )
 
 
-def evidence(evidence_id: int = 4, *, uncertain: bool = False) -> EvidenceEntry:
+def evidence(
+    evidence_id: int = 4,
+    *,
+    text: str = "原始证据",
+    uncertain: bool = False,
+) -> EvidenceEntry:
     return EvidenceEntry(
         evidence_id=evidence_id,
         source="transcript",
-        text="原始证据",
+        text=text,
         start=1.0,
         end=3.0,
         uncertain=uncertain,
@@ -58,6 +64,80 @@ def test_study_note_rejects_missing_and_duplicate_catalog_ids() -> None:
         )
 
 
+def test_grounded_summary_item_rejects_duplicate_evidence_ids() -> None:
+    with pytest.raises(ValidationError, match="unique"):
+        GroundedSummaryItem(text="观点", evidence_ids=[4, 4])
+
+
+def test_study_note_rejects_unused_evidence() -> None:
+    point = GroundedSummaryItem(text="观点", evidence_ids=[4])
+
+    with pytest.raises(ValidationError, match="first-use"):
+        StudyNote(
+            mode="summary",
+            core_problem=None,
+            reasoning_steps=[],
+            key_points=[point],
+            conclusion=None,
+            actions=[],
+            evidence=[evidence(4), evidence(5)],
+        )
+
+
+def test_study_note_rejects_out_of_order_evidence() -> None:
+    with pytest.raises(ValidationError, match="first-use"):
+        StudyNote(
+            mode="summary",
+            core_problem=GroundedSummaryItem(text="问题", evidence_ids=[4]),
+            reasoning_steps=[],
+            key_points=[GroundedSummaryItem(text="观点", evidence_ids=[5])],
+            conclusion=None,
+            actions=[],
+            evidence=[evidence(5), evidence(4)],
+        )
+
+
+@pytest.mark.parametrize(
+    ("core_problem", "key_points", "actions", "catalog"),
+    [
+        (
+            GroundedSummaryItem(text="改写后的证据", evidence_ids=[4]),
+            [GroundedSummaryItem(text="原始证据", evidence_ids=[4])],
+            [],
+            [evidence(4)],
+        ),
+        (
+            None,
+            [GroundedSummaryItem(text="改写后的观点", evidence_ids=[4])],
+            [],
+            [evidence(4)],
+        ),
+        (
+            None,
+            [GroundedSummaryItem(text="原始证据", evidence_ids=[4])],
+            [GroundedSummaryItem(text="原始证据", evidence_ids=[4, 5])],
+            [evidence(4), evidence(5)],
+        ),
+    ],
+)
+def test_extractive_mode_rejects_paraphrased_or_multi_evidence_items(
+    core_problem: GroundedSummaryItem | None,
+    key_points: list[GroundedSummaryItem],
+    actions: list[GroundedSummaryItem],
+    catalog: list[EvidenceEntry],
+) -> None:
+    with pytest.raises(ValidationError, match="extractive"):
+        StudyNote(
+            mode="extractive",
+            core_problem=core_problem,
+            reasoning_steps=[],
+            key_points=key_points,
+            conclusion=None,
+            actions=actions,
+            evidence=catalog,
+        )
+
+
 def test_long_grounded_text_is_valid_and_round_trips() -> None:
     raw = "e" * 800
     point = GroundedSummaryItem(text=raw, evidence_ids=[4])
@@ -68,7 +148,7 @@ def test_long_grounded_text_is_valid_and_round_trips() -> None:
         key_points=[point],
         conclusion=None,
         actions=[],
-        evidence=[evidence()],
+        evidence=[evidence(text=raw)],
     )
 
     restored = StudyNote.model_validate(note.model_dump())
@@ -76,3 +156,4 @@ def test_long_grounded_text_is_valid_and_round_trips() -> None:
     assert restored == note
     assert restored.core_problem is not None
     assert restored.core_problem.text == raw
+    assert restored.key_points[0].text == attributed_key_point(raw)

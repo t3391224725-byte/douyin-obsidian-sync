@@ -99,6 +99,30 @@ def study_note() -> StudyNote:
     )
 
 
+def extractive_study_note() -> StudyNote:
+    summary = study_note()
+    first, second = summary.evidence
+    return StudyNote(
+        mode="extractive",
+        core_problem=GroundedSummaryItem(
+            text=first.text, evidence_ids=[first.evidence_id]
+        ),
+        reasoning_steps=[
+            GroundedSummaryItem(text=first.text, evidence_ids=[first.evidence_id])
+        ],
+        key_points=[
+            GroundedSummaryItem(text=second.text, evidence_ids=[second.evidence_id])
+        ],
+        conclusion=GroundedSummaryItem(
+            text=second.text, evidence_ids=[second.evidence_id]
+        ),
+        actions=[
+            GroundedSummaryItem(text=second.text, evidence_ids=[second.evidence_id])
+        ],
+        evidence=list(summary.evidence),
+    )
+
+
 def transcript() -> list[TranscriptSegment]:
     return [TranscriptSegment(0, 5, "\u6750\u6599\u5f88\u91cd\u8981", True)]
 
@@ -294,8 +318,15 @@ def test_renderer_uses_program_owned_absence_messages() -> None:
 
 def test_renderer_marks_only_the_exact_extractive_fallback() -> None:
     assert EXTRACTIVE_NOTICE not in render_note(video(), study_note(), [], [])
-    fallback = study_note().model_copy(update={"mode": "extractive"})
+    fallback = extractive_study_note()
     assert f"> {EXTRACTIVE_NOTICE}" in render_note(video(), fallback, [], [])
+
+
+def test_renderer_rejects_model_copy_extractive_forgery_before_rendering() -> None:
+    forged = study_note().model_copy(update={"mode": "extractive"})
+
+    with pytest.raises(ValueError, match="extractive"):
+        render_note(video(), forged, [], [])
 
 
 def test_reused_evidence_is_listed_once_in_first_use_order() -> None:

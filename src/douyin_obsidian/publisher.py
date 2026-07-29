@@ -5,7 +5,6 @@ import html
 import os
 import re
 import tempfile
-import unicodedata
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path, PurePosixPath
@@ -20,12 +19,12 @@ from douyin_obsidian.study_note import (
     EvidenceEntry,
     GroundedSummaryItem,
     StudyNote,
+    normalize_published_text,
 )
 
 _INVALID_FILENAME = re.compile(r'[<>:"/\\|?*]+')
 _SEPARATORS = re.compile(r'[-\s]+')
 _MONTH = re.compile(r"^\d{4}-\d{2}$")
-_CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]")
 _WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{number}" for number in range(1, 10)), *(f"LPT{number}" for number in range(1, 10))}
 _MAX_VIDEO_ID_LENGTH = 128
 _REPARSE_POINT = 0x400
@@ -45,7 +44,7 @@ def safe_filename(generated_on: date, title: str, video_id: str) -> str:
     digest = hashlib.sha256(video_id.encode("ascii")).hexdigest()[:10]
     suffix = f"-{digest}-{video_id[-6:]}.md"
     prefix = generated_on.isoformat() + "-"
-    cleaned_title = _INVALID_FILENAME.sub("-", _normalized_text(title))
+    cleaned_title = _INVALID_FILENAME.sub("-", normalize_published_text(title))
     cleaned_title = _SEPARATORS.sub("-", cleaned_title).strip("-. ") or "untitled"
     if cleaned_title.split(".", 1)[0].upper() in _WINDOWS_RESERVED:
         cleaned_title = f"{cleaned_title}-note"
@@ -397,20 +396,14 @@ def _validated_video_id(video_id: str) -> str:
     return video_id
 
 
-def _normalized_text(value: str) -> str:
-    normalized = unicodedata.normalize("NFKC", value)
-    normalized = "".join(character for character in normalized if unicodedata.category(character) not in {"Cc", "Cf"})
-    return re.sub(r"\s+", " ", _CONTROL_CHARACTERS.sub("", normalized)).strip()
-
-
 def _markdown_text(value: str) -> str:
-    normalized = html.escape(_normalized_text(value), quote=False)
+    normalized = html.escape(normalize_published_text(value), quote=False)
     return re.sub(r"([\\`*_{}\[\]()<>#+\-.!|:])", r"\\\1", normalized)
 
 
 def _obsidian_link_value(value: str) -> str:
     return (
-        html.escape(_normalized_text(value), quote=False)
+        html.escape(normalize_published_text(value), quote=False)
         .replace("[", "&#91;")
         .replace("]", "&#93;")
         .replace("|", "&#124;")

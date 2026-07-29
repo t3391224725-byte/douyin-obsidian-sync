@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -11,6 +12,17 @@ CONCLUSION_ABSENT = "视频未明确给出结论。"
 ACTIONS_ABSENT = "视频未给出明确建议。"
 EXTRACTIVE_NOTICE = "本笔记为摘录式回退，内容保持原文表达。"
 EvidenceId = Annotated[int, Field(strict=True, ge=0)]
+_CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def normalize_published_text(value: str) -> str:
+    normalized = unicodedata.normalize("NFKC", value)
+    normalized = "".join(
+        character
+        for character in normalized
+        if unicodedata.category(character) not in {"Cc", "Cf"}
+    )
+    return re.sub(r"\s+", " ", _CONTROL_CHARACTERS.sub("", normalized)).strip()
 
 
 def attributed_key_point(text: str) -> str:
@@ -67,6 +79,13 @@ class GroundedSummaryItem(BaseModel):
             raise ValueError("summary text must not be blank")
         return value
 
+    @field_validator("evidence_ids")
+    @classmethod
+    def evidence_ids_must_be_unique(cls, values: list[int]) -> list[int]:
+        if len(values) != len(set(values)):
+            raise ValueError("summary item evidence identifiers must be unique")
+        return values
+
 
 class StudyNote(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -103,7 +122,46 @@ class StudyNote(BaseModel):
         ids = [entry.evidence_id for entry in self.evidence]
         if len(ids) != len(set(ids)):
             raise ValueError("evidence identifiers must be unique")
-        available = set(ids)
-        if any(not set(item.evidence_ids) <= available for item in self.iter_items()):
+        items = self.iter_items()
+        first_use = list(
+            dict.fromkeys(
+                evidence_id
+                for item in items
+                for evidence_id in item.evidence_ids
+            )
+        )
+        if not set(first_use) <= set(ids):
             raise ValueError("referenced evidence is absent from the note catalog")
+        if ids != first_use:
+            raise ValueError(
+                "evidence catalog must exactly match first-use identifier order"
+            )
+        if self.mode == "extractive":
+            self._validate_extractive_items()
         return self
+
+    def _validate_extractive_items(self) -> None:
+        by_id = {entry.evidence_id: entry for entry in self.evidence}
+        non_key_points = [
+            *([self.core_problem] if self.core_problem is not None else []),
+            *self.reasoning_steps,
+            *([self.conclusion] if self.conclusion is not None else []),
+            *self.actions,
+        ]
+        for item in non_key_points:
+            if (
+                len(item.evidence_ids) != 1
+                or item.text != by_id[item.evidence_ids[0]].text
+            ):
+                raise ValueError(
+                    "extractive items must exactly copy one evidence entry"
+                )
+        for item in self.key_points:
+            if (
+                len(item.evidence_ids) != 1
+                or item.text
+                != attributed_key_point(by_id[item.evidence_ids[0]].text)
+            ):
+                raise ValueError(
+                    "extractive key points must attribute exactly one evidence entry"
+                )
