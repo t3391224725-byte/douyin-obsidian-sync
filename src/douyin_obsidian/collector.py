@@ -10,7 +10,8 @@ from douyin_obsidian.models import DiscoveredVideo
 
 
 VIDEO_RE = re.compile(r"https?://(?:www\.)?douyin\.com/video/(\d+)(?=$|[/?#])")
-VIDEO_ANCHOR_SELECTOR = "a[href*='/video/']"
+FAVORITE_LIST_SELECTOR = '[data-e2e="user-favorite-list"] [data-e2e="scroll-list"]'
+VIDEO_ANCHOR_SELECTOR = f"{FAVORITE_LIST_SELECTOR} li a[href*='/video/']"
 FAVORITES_TAB_NAME = "收藏"
 SCROLL_CONTAINER_SELECTOR = ".route-scroll-container"
 INITIAL_RENDER_TIMEOUT_MS = 3_000
@@ -60,7 +61,9 @@ def _wait_for_anchor_growth(page: Any, previous_count: int) -> None:
     """Give an infinite-scroll render one bounded chance to add anchors."""
     try:
         page.wait_for_function(
-            """previousCount => document.querySelectorAll(\"a[href*='/video/']\").length > previousCount""",
+            """previousCount => document.querySelectorAll(
+                '[data-e2e="user-favorite-list"] [data-e2e="scroll-list"] li a[href*="/video/"]'
+            ).length > previousCount""",
             arg=previous_count,
             timeout=SCROLL_GROWTH_TIMEOUT_MS,
         )

@@ -100,7 +100,7 @@ class FakeCollectionPage:
             return FakeBodyLocator()
         if selector == ".route-scroll-container":
             return FakeScrollContainer(self)
-        assert selector == "a[href*='/video/']"
+        assert "user-favorite-list" in selector and "scroll-list" in selector
         return FakeAnchorLocator(self.pages, self)
 
     def get_by_role(self, role: str, *, name: str, exact: bool) -> FakeFavoritesTab:
@@ -140,7 +140,7 @@ class DelayedCollectionPage(FakeCollectionPage):
     def locator(self, selector: str) -> FakeBodyLocator | FakeAnchorLocator:
         if selector in ("body", ".route-scroll-container"):
             return super().locator(selector)
-        assert selector == "a[href*='/video/']"
+        assert "user-favorite-list" in selector and "scroll-list" in selector
         return DelayedAnchorLocator(self.pages, self)
 
 
@@ -159,7 +159,7 @@ class DelayedGrowthCollectionPage(FakeCollectionPage):
     def locator(self, selector: str) -> FakeBodyLocator | FakeAnchorLocator:
         if selector in ("body", ".route-scroll-container"):
             return super().locator(selector)
-        assert selector == "a[href*='/video/']"
+        assert "user-favorite-list" in selector and "scroll-list" in selector
         return DelayedGrowthAnchorLocator(self.pages, self)
 
     def wait_for_function(self, expression: str, arg: int | None = None, *, timeout: int) -> None:
@@ -186,6 +186,35 @@ class NeverActivatesFavoritesCollectionPage(FakeCollectionPage):
         if "aria-selected" in expression:
             raise PlaywrightTimeoutError("favorites did not activate")
         super().wait_for_function(expression, arg, timeout=timeout)
+
+
+class FooterContaminatedCollectionPage(FakeCollectionPage):
+    def __init__(self) -> None:
+        favorite = {"href": "https://www.douyin.com/video/101", "text": "favorite", "aria": ""}
+        footer = {"href": "https://www.douyin.com/video/999?source=Baiduspider", "text": "footer recommendation", "aria": ""}
+        super().__init__([[favorite]])
+        self.favorite_pages = [[favorite]]
+        self.global_pages = [[footer, favorite]]
+        self.anchor_selectors: list[str] = []
+
+    def locator(self, selector: str) -> FakeBodyLocator | FakeAnchorLocator:
+        if selector in ("body", ".route-scroll-container"):
+            return super().locator(selector)
+        self.anchor_selectors.append(selector)
+        if "user-favorite-list" in selector and "scroll-list" in selector:
+            return FakeAnchorLocator(self.favorite_pages, self)
+        if selector == "a[href*='/video/']":
+            return FakeAnchorLocator(self.global_pages, self)
+        raise AssertionError(f"unexpected selector: {selector}")
+
+
+def test_collect_recent_excludes_video_links_from_the_page_footer() -> None:
+    page = FooterContaminatedCollectionPage()
+
+    items = collect_recent(page, page.url, limit=1)
+
+    assert [item.video_id for item in items] == ["101"]
+    assert any("user-favorite-list" in selector for selector in page.anchor_selectors)
 
 
 def test_collect_recent_reads_normal_videos_in_order_and_stops_at_limit() -> None:
