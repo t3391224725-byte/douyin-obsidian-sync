@@ -40,6 +40,16 @@ def test_installer_uses_a_limited_interactive_current_user_without_secrets() -> 
     assert "-RunLevel Highest" not in script
 
 
+def test_installer_uses_the_powershell_interactive_logon_enum() -> None:
+    script = executable_script(read_installer())
+
+    principal_call = next(
+        line for line in script.splitlines() if "New-ScheduledTaskPrincipal" in line
+    )
+    assert "-LogonType Interactive " in principal_call
+    assert "-LogonType InteractiveToken" not in principal_call
+
+
 def test_installer_locks_the_action_to_the_resolved_run_script_and_verifies_it() -> None:
     script = read_installer()
 

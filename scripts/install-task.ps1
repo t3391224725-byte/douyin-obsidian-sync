@@ -18,7 +18,7 @@ $actionArguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $runScrip
 $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $actionArguments -WorkingDirectory $projectRoot
 $trigger = New-ScheduledTaskTrigger -Daily -At '22:30'
 $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -RunOnlyIfNetworkAvailable -ExecutionTimeLimit (New-TimeSpan -Hours 8)
-$principal = New-ScheduledTaskPrincipal -UserId $expectedUser -LogonType InteractiveToken -RunLevel Limited
+$principal = New-ScheduledTaskPrincipal -UserId $expectedUser -LogonType Interactive -RunLevel Limited
 
 Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description 'Sync new Douyin favorites to local Obsidian cards; catch up at next sign-in.' -Force | Out-Null
 
