@@ -56,3 +56,23 @@ def test_study_note_rejects_missing_and_duplicate_catalog_ids() -> None:
             key_points=[point], conclusion=None, actions=[],
             evidence=[evidence(4), evidence(4)],
         )
+
+
+def test_long_grounded_text_is_valid_and_round_trips() -> None:
+    raw = "e" * 800
+    point = GroundedSummaryItem(text=raw, evidence_ids=[4])
+    note = StudyNote(
+        mode="extractive",
+        core_problem=point,
+        reasoning_steps=[],
+        key_points=[point],
+        conclusion=None,
+        actions=[],
+        evidence=[evidence()],
+    )
+
+    restored = StudyNote.model_validate(note.model_dump())
+
+    assert restored == note
+    assert restored.core_problem is not None
+    assert restored.core_problem.text == raw

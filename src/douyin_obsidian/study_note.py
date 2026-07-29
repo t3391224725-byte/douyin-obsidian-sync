@@ -15,9 +15,11 @@ EvidenceId = Annotated[int, Field(strict=True, ge=0)]
 
 def attributed_key_point(text: str) -> str:
     text = text.strip()
-    text = re.sub(r"^(?:视频作者认为\s*[:：]?\s*)+", "", text)
     if not text:
         raise ValueError("key point text must not be blank")
+    text = re.sub(r"^(?:视频作者认为\s*[:：]?\s*)+", "", text)
+    if not text:
+        return "视频作者认为："
     return f"视频作者认为：{text}"
 
 
@@ -54,7 +56,7 @@ class EvidenceEntry(BaseModel):
 class GroundedSummaryItem(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    text: str = Field(min_length=1, max_length=600)
+    text: str = Field(min_length=1)
     evidence_ids: list[EvidenceId] = Field(min_length=1, max_length=5)
 
     @field_validator("text")

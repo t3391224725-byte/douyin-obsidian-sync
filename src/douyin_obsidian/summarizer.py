@@ -162,11 +162,8 @@ def _grounded(
 def _exact_extractive_item(
     entry: EvidenceEntry, *, attributed: bool = False
 ) -> GroundedSummaryItem:
-    """Create a raw fallback item without applying the generated-text length bound."""
     text = attributed_key_point(entry.text) if attributed else entry.text
-    return GroundedSummaryItem.model_construct(
-        text=text, evidence_ids=[entry.evidence_id]
-    )
+    return GroundedSummaryItem(text=text, evidence_ids=[entry.evidence_id])
 
 
 def _extractive_fallback(
@@ -403,6 +400,11 @@ class OllamaSummarizer:
         _validate_item_ids(
             draft.key_points, selection.key_point_evidence_ids, "key point"
         )
+        if any(
+            attributed_key_point(item.text) == "视频作者认为："
+            for item in draft.key_points
+        ):
+            raise UngroundedOutput("key point contains only the attribution prefix")
         if draft.conclusion is not None:
             _validate_item_ids(
                 [draft.conclusion],
