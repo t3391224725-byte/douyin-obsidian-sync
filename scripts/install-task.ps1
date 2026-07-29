@@ -3,6 +3,7 @@ $ErrorActionPreference = 'Stop'
 # 抖音收藏到Obsidian
 $taskName = ([string]::Concat([char]0x6296, [char]0x97F3, [char]0x6536, [char]0x85CF, [char]0x5230) + 'Obsidian')
 $expectedUser = "$env:USERDOMAIN\$env:USERNAME"
+$expectedSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $runScript = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot 'run.ps1') -ErrorAction Stop).Path
 $projectRoot = (Resolve-Path -LiteralPath (Split-Path -Parent $PSScriptRoot) -ErrorAction Stop).Path
 
@@ -62,12 +63,20 @@ if (-not $isEightHourExecutionLimit) {
     throw "Scheduled task execution limit must be exactly eight hours; got: $registeredExecutionLimitText"
 }
 
-if ([string]$registeredTask.Principal.UserId -ine $expectedUser) {
+try {
+    $registeredIdentity = [System.Security.Principal.NTAccount]::new([string]$registeredTask.Principal.UserId)
+    $registeredSid = $registeredIdentity.Translate([System.Security.Principal.SecurityIdentifier]).Value
+}
+catch {
+    throw "Scheduled task principal could not be resolved: $($registeredTask.Principal.UserId)"
+}
+
+if ($registeredSid -ne $expectedSid) {
     throw "Scheduled task principal user does not match the current user: $expectedUser"
 }
 
 $registeredLogonType = [string]$registeredTask.Principal.LogonType
-if ($registeredLogonType -notin @('InteractiveToken', '3')) {
+if ($registeredLogonType -notin @('Interactive', 'InteractiveToken', '3')) {
     throw "Scheduled task must use InteractiveToken logon; got: $registeredLogonType"
 }
 

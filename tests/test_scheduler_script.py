@@ -35,7 +35,9 @@ def test_installer_uses_a_limited_interactive_current_user_without_secrets() -> 
 
     assert "$env:USERDOMAIN\\$env:USERNAME" in script
     assert "-RunLevel Limited" in script
-    assert "system" not in lowered
+    assert "-userid 'system'" not in lowered
+    assert "nt authority\\system" not in lowered
+    assert "-logontype serviceaccount" not in lowered
     assert "password" not in lowered
     assert "-RunLevel Highest" not in script
 
@@ -79,3 +81,17 @@ def test_installer_semantically_verifies_all_registered_settings_and_principal()
     assert "Limited" in script
     assert "New-TimeSpan -Hours 8" in script
     assert script.count("throw ") >= 7
+
+
+def test_installer_compares_the_registered_user_by_windows_sid() -> None:
+    script = executable_script(read_installer())
+
+    assert "[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value" in script
+    assert "Translate([System.Security.Principal.SecurityIdentifier])" in script
+    assert "$registeredTask.Principal.UserId -ine $expectedUser" not in script
+
+
+def test_installer_accepts_powershell_and_xml_interactive_readback_names() -> None:
+    script = executable_script(read_installer())
+
+    assert "@('Interactive', 'InteractiveToken', '3')" in script
