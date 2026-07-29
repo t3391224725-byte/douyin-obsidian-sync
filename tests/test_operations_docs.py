@@ -34,3 +34,19 @@ def test_operations_guide_preserves_the_safe_operator_contract() -> None:
 
     assert "Never bypass" in guide
     assert "only after live acceptance" in guide
+
+
+def test_operations_requires_study_note_evidence_review_before_scheduler() -> None:
+    content = (PROJECT_ROOT / "docs" / "operations.md").read_text(encoding="utf-8")
+
+    for required in (
+        "核心问题",
+        "论证思路",
+        "关键观点",
+        "结论",
+        "可执行建议",
+        "观点依据",
+        "支持性原文片段",
+        "语义核对",
+    ):
+        assert required in content
