@@ -75,8 +75,10 @@ class GroundedSummaryItem(BaseModel):
     @classmethod
     def strip_text(cls, value: str) -> str:
         value = value.strip()
-        if not value:
-            raise ValueError("summary text must not be blank")
+        if not normalize_published_text(value):
+            raise ValueError(
+                "summary text must remain visible after publication normalization"
+            )
         return value
 
     @field_validator("evidence_ids")

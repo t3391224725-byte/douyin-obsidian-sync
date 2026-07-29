@@ -14,6 +14,7 @@ from douyin_obsidian.study_note import (
     attributed_key_point,
 )
 from douyin_obsidian.summarizer import (
+    DraftSummaryItem,
     GroundedPoint,
     KnowledgeCard,
     MalformedOutput,
@@ -269,6 +270,39 @@ def test_generated_prefix_only_key_point_repairs_then_uses_fallback() -> None:
 
     assert calls == 3
     assert note.mode == "extractive"
+    assert note.key_points[0].text == attributed_key_point(_inputs()[0][1].text)
+
+
+@pytest.mark.parametrize("text", ["\u200b", "\x00\u2060"])
+def test_draft_summary_item_rejects_publication_invisible_text(text: str) -> None:
+    with pytest.raises(ValidationError, match="publication"):
+        DraftSummaryItem(text=text, evidence_ids=[0])
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        rewritten(core_problem={"text": "\u200b", "evidence_ids": [0]}),
+        rewritten(
+            key_points=[
+                {
+                    "text": "视频作者认为：\x00\u2060",
+                    "evidence_ids": [1],
+                }
+            ]
+        ),
+    ],
+    ids=["zero-width-blank", "control-format-attribution-only"],
+)
+def test_stage_two_rejects_publication_invisible_or_attribution_only_prose(
+    invalid: dict[str, object],
+) -> None:
+    note, calls = summarize_with_responses(selection(), invalid, invalid)
+
+    assert calls == 3
+    assert note.mode == "extractive"
+    assert note.core_problem is not None
+    assert note.core_problem.text == _inputs()[0][0].text
     assert note.key_points[0].text == attributed_key_point(_inputs()[0][1].text)
 
 
@@ -541,6 +575,25 @@ def test_summarizer_filters_short_entries_and_rejects_empty_catalog() -> None:
             [TranscriptSegment(0, 1, "abc", False)],
             [OcrLine(2, "xy", 0.9, False)],
         )
+    assert calls == 0
+
+
+@pytest.mark.parametrize("invisible", ["\u200b" * 4, "\x00\u2060" * 2])
+def test_summarizer_filters_publication_invisible_evidence_before_request(
+    invisible: str,
+) -> None:
+    calls = 0
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200)
+
+    with pytest.raises(UngroundedOutput, match="evidence catalog"):
+        _summarizer(httpx.MockTransport(handler)).summarize(
+            "title", [TranscriptSegment(0, 1, invisible, False)], []
+        )
+
     assert calls == 0
 
 

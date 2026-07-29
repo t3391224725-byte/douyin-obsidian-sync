@@ -49,6 +49,14 @@ def test_evidence_ids_are_strict_nonnegative_integers(bad_id: object) -> None:
         GroundedSummaryItem(text="观点", evidence_ids=[bad_id])
 
 
+@pytest.mark.parametrize("text", ["\u200b", "\x00\u2060"])
+def test_grounded_summary_item_rejects_publication_invisible_text(
+    text: str,
+) -> None:
+    with pytest.raises(ValidationError, match="publication"):
+        GroundedSummaryItem(text=text, evidence_ids=[4])
+
+
 def test_study_note_rejects_missing_and_duplicate_catalog_ids() -> None:
     point = GroundedSummaryItem(text="观点", evidence_ids=[4])
     with pytest.raises(ValidationError, match="referenced evidence"):

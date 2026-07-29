@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import ipaddress
 import json
-import re
 import socket
 from copy import deepcopy
 from typing import Literal
@@ -39,6 +38,7 @@ _RESERVED_ABSENCE_MESSAGES = {
     normalize_published_text(value)
     for value in (CORE_PROBLEM_ABSENT, CONCLUSION_ABSENT, ACTIONS_ABSENT)
 }
+_ATTRIBUTION_PREFIX = normalize_published_text("视频作者认为：")
 
 
 class GroundedPoint(BaseModel):
@@ -113,8 +113,10 @@ class DraftSummaryItem(BaseModel):
     @field_validator("text")
     @classmethod
     def text_must_not_be_blank(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("summary text must not be blank")
+        if not normalize_published_text(value):
+            raise ValueError(
+                "summary text must remain visible after publication normalization"
+            )
         return value
 
 
@@ -424,7 +426,8 @@ class OllamaSummarizer:
             draft.key_points, selection.key_point_evidence_ids, "key point"
         )
         if any(
-            attributed_key_point(item.text) == "视频作者认为："
+            normalize_published_text(attributed_key_point(item.text))
+            == _ATTRIBUTION_PREFIX
             for item in draft.key_points
         ):
             raise UngroundedOutput("key point contains only the attribution prefix")
@@ -525,7 +528,7 @@ class OllamaSummarizer:
         entries: list[EvidenceEntry] = []
         for segment in transcript:
             text = segment.text.strip()
-            if len(_normalize_whitespace(text)) >= _MIN_EVIDENCE_LENGTH:
+            if len(normalize_published_text(text)) >= _MIN_EVIDENCE_LENGTH:
                 entries.append(
                     EvidenceEntry(
                         evidence_id=len(entries),
@@ -538,7 +541,7 @@ class OllamaSummarizer:
                 )
         for line in ocr:
             text = line.text.strip()
-            if len(_normalize_whitespace(text)) >= _MIN_EVIDENCE_LENGTH:
+            if len(normalize_published_text(text)) >= _MIN_EVIDENCE_LENGTH:
                 entries.append(
                     EvidenceEntry(
                         evidence_id=len(entries),
@@ -623,7 +626,3 @@ def _untrusted_payload(payload: dict[str, object]) -> str:
     return "BEGIN_UNTRUSTED_VIDEO_DATA\n" + json.dumps(
         payload, ensure_ascii=False, separators=(",", ":")
     ) + "\nEND_UNTRUSTED_VIDEO_DATA"
-
-
-def _normalize_whitespace(value: str) -> str:
-    return re.sub(r"\s+", " ", value).strip()

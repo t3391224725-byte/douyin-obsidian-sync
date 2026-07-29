@@ -244,6 +244,20 @@ def test_invalid_note_validation_leaves_existing_target_unchanged(tmp_path: Path
     assert not list(target.parent.glob("*.tmp"))
 
 
+@pytest.mark.parametrize("text", ["\u200b", "\x00\u2060"])
+def test_renderer_rejects_publication_invisible_model_copy_forgery(
+    text: str,
+) -> None:
+    core_problem = study_note().core_problem
+    assert core_problem is not None
+    forged = study_note().model_copy(
+        update={"core_problem": core_problem.model_copy(update={"text": text})}
+    )
+
+    with pytest.raises(ValueError, match="publication"):
+        render_note(video(), forged, [], [])
+
+
 def test_rebuild_index_is_deterministic_and_lists_completed_notes_only(tmp_path: Path) -> None:
     config = config_for(tmp_path / "vault")
     notes_prefix = config.notes_root.relative_to(config.vault_root).as_posix()
