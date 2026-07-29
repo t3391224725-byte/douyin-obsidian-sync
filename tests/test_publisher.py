@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import replace
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -10,7 +11,6 @@ import pytest
 from douyin_obsidian.config import AppConfig
 from douyin_obsidian.models import OcrLine, TranscriptSegment, VideoRecord, VideoStatus
 from douyin_obsidian.publisher import (
-    FACTS_WARNING,
     rebuild_index,
     publish_note,
     find_published_note,
@@ -19,7 +19,15 @@ from douyin_obsidian.publisher import (
     safe_filename,
     snapshot_published_note,
 )
-from douyin_obsidian.summarizer import GroundedPoint, KnowledgeCard, SOURCE_WARNING
+from douyin_obsidian.study_note import (
+    ACTIONS_ABSENT,
+    CONCLUSION_ABSENT,
+    CORE_PROBLEM_ABSENT,
+    EXTRACTIVE_NOTICE,
+    EvidenceEntry,
+    GroundedSummaryItem,
+    StudyNote,
+)
 
 
 def config_for(vault: Path) -> AppConfig:
@@ -54,14 +62,40 @@ def video(video_id: str = "123456789", title: str = "\u6750\u6599\u5b66\u4e60") 
     )
 
 
-def card() -> KnowledgeCard:
-    return KnowledgeCard(
-        overview="\u6982\u8ff0\u5185\u5bb9",
-        key_points=[GroundedPoint(text="\u89c6\u9891\u4f5c\u8005\u8ba4\u4e3a\u6750\u6599\u5f88\u91cd\u8981", evidence="\u6750\u6599\u5f88\u91cd\u8981")],
-        facts=[GroundedPoint(text="\u6848\u4f8b\u6570\u636e", evidence="800\u5ea6")],
-        actions=["\u8bb0\u5f55\u6e29\u5ea6"],
-        concepts=["\u76f8\u53d8"],
-        source_warning=SOURCE_WARNING,
+def study_note() -> StudyNote:
+    return StudyNote(
+        mode="summary",
+        core_problem=GroundedSummaryItem(
+            text="视频讨论如何查考研考点。", evidence_ids=[7]
+        ),
+        reasoning_steps=[
+            GroundedSummaryItem(text="先说明考点选择的重要性。", evidence_ids=[7])
+        ],
+        key_points=[
+            GroundedSummaryItem(text="应在报名前核对考点要求。", evidence_ids=[12])
+        ],
+        conclusion=GroundedSummaryItem(
+            text="考点选择错误会影响参加考试。", evidence_ids=[12]
+        ),
+        actions=[GroundedSummaryItem(text="在研招网核对考点公告。", evidence_ids=[12])],
+        evidence=[
+            EvidenceEntry(
+                evidence_id=7,
+                source="transcript",
+                text="考点一定要选对",
+                start=0.0,
+                end=4.0,
+                uncertain=False,
+            ),
+            EvidenceEntry(
+                evidence_id=12,
+                source="ocr",
+                text="报名前核对考点要求",
+                timestamp=8.0,
+                confidence=0.94,
+                uncertain=True,
+            ),
+        ],
     )
 
 
@@ -105,15 +139,23 @@ def test_safe_filename_is_bounded_by_windows_utf16_units_with_astral_text() -> N
 
 def test_find_published_note_uses_full_id_digest_and_validates_layout(tmp_path: Path) -> None:
     config = config_for(tmp_path / "vault")
-    note = publish_note(config, video(), card(), transcript(), ocr(), date(2026, 7, 28))
+    note = publish_note(config, video(), study_note(), transcript(), ocr(), date(2026, 7, 28))
     found = find_published_note(config, replace(video(title="renamed"), status=VideoStatus.PROCESSING))
     assert found == note
 
 
 def test_regeneration_atomically_reuses_existing_safe_note_path(tmp_path: Path) -> None:
     config = config_for(tmp_path / "vault")
-    original = publish_note(config, video(), card(), transcript(), ocr(), date(2026, 7, 28))
-    updated = card().model_copy(update={"overview": "updated overview"})
+    original = publish_note(
+        config, video(), study_note(), transcript(), ocr(), date(2026, 7, 28)
+    )
+    updated = study_note().model_copy(
+        update={
+            "core_problem": GroundedSummaryItem(
+                text="updated overview", evidence_ids=[7]
+            )
+        }
+    )
 
     regenerated = publish_note(
         config,
@@ -138,23 +180,23 @@ def test_find_published_note_ignores_matching_suffix_with_wrong_canonical_link(t
     assert find_published_note(config, video()) is None
 
 
-def test_render_note_has_only_required_content_in_required_order() -> None:
-    rendered = render_note(video(), card(), transcript(), ocr())
-    sections = ["\u5185\u5bb9\u6982\u8ff0", "\u5173\u952e\u89c2\u70b9", "\u4e8b\u5b9e\u3001\u6570\u636e\u4e0e\u6848\u4f8b", "\u53ef\u884c\u52a8\u5efa\u8bae", "\u76f8\u5173\u77e5\u8bc6\u70b9"]
+def test_render_note_has_study_sections_and_only_supporting_evidence() -> None:
+    unreferenced = [TranscriptSegment(20, 25, "完整但未引用的转写", False)]
+    rendered = render_note(video(), study_note(), unreferenced, [])
+    sections = ["核心问题", "论证思路", "关键观点", "结论", "可执行建议", "观点依据"]
 
-    assert rendered.startswith("# \u6750\u6599\u5b66\u4e60\n\n[\u539f\u89c6\u9891](https://www.douyin.com/video/123456789)")
-    assert [rendered.index(f"## {section}") for section in sections] == sorted(
-        rendered.index(f"## {section}") for section in sections
+    assert rendered.startswith(
+        "# 材料学习\n\n[原视频](https://www.douyin.com/video/123456789)"
     )
-    assert rendered.count("<details>") == 1
-    assert FACTS_WARNING in rendered
-    assert "\u3010\u4e0d\u786e\u5b9a\u3011[00:00-00:05] \u6750\u6599\u5f88\u91cd\u8981" in rendered
-    assert "\u3010\u4e0d\u786e\u5b9a\u3011[00:10][\u7f6e\u4fe1\u5ea6 0.94] 800\u5ea6" in rendered
-    assert "evidence" not in rendered
-    assert "---" not in rendered
-    assert "#tag" not in rendered
-    for forbidden in ("\u4f5c\u8005\uff1a", "\u53d1\u5e03\u65f6\u95f4", "\u6536\u85cf\u65f6\u95f4"):
-        assert forbidden not in rendered
+    assert [rendered.index(f"## {name}") for name in sections] == sorted(
+        rendered.index(f"## {name}") for name in sections
+    )
+    assert "[证据 1]" in rendered and "[证据 2]" in rendered
+    assert "[语音 00:00-00:04] 考点一定要选对" in rendered
+    assert "【不确定】[画面 00:08][置信度 0.94] 报名前核对考点要求" in rendered
+    assert "【依据含不确定识别】" in rendered
+    assert "完整但未引用的转写" not in rendered
+    assert "<details>" not in rendered
 
 
 def test_invalid_note_validation_leaves_existing_target_unchanged(tmp_path: Path) -> None:
@@ -163,7 +205,13 @@ def test_invalid_note_validation_leaves_existing_target_unchanged(tmp_path: Path
     target = config.notes_root / "2026-07" / safe_filename(generated_on, video().title, video().video_id)
     target.parent.mkdir(parents=True)
     target.write_text("keep me", encoding="utf-8")
-    invalid = card().model_copy(update={"overview": " "})
+    invalid_core_problem = study_note().core_problem
+    assert invalid_core_problem is not None
+    invalid = study_note().model_copy(
+        update={
+            "core_problem": invalid_core_problem.model_copy(update={"text": " "})
+        }
+    )
 
     with pytest.raises(ValueError):
         publish_note(config, video(), invalid, transcript(), ocr(), generated_on)
@@ -204,18 +252,57 @@ def test_publish_uses_canonical_video_url_and_escapes_adversarial_markdown(tmp_p
         video(title="#tag\n## injected </details> [link]|pipe"),
         url="https://attacker.test/not-a-video",
     )
-    hostile_card = card().model_copy(
-        update={"overview": "## injected\n</details>", "actions": ["#tag\n- injected"]}
+    hostile_text = (
+        "## injected\n</details> [link](https://attacker.test/x)|pipe\x00<tag> #tag"
+    )
+    hostile_note = study_note().model_copy(
+        update={
+            "core_problem": GroundedSummaryItem(
+                text=hostile_text, evidence_ids=[7]
+            ),
+            "actions": [GroundedSummaryItem(text=hostile_text, evidence_ids=[7])],
+            "evidence": [
+                study_note().evidence[0].model_copy(update={"text": hostile_text}),
+                study_note().evidence[1],
+            ],
+        }
     )
 
-    rendered = render_note(hostile, hostile_card, [TranscriptSegment(0, 1, "</details>\n#tag", False)], ocr())
+    rendered = render_note(hostile, hostile_note, transcript(), ocr())
 
     assert "[\u539f\u89c6\u9891](https://www.douyin.com/video/123456789)" in rendered
-    assert "attacker.test" not in rendered
-    assert rendered.count("<details>") == 1
-    assert rendered.count("</details>") == 1
+    assert rendered.count("https://") == 1
+    assert len(re.findall(r"^## ", rendered, flags=re.MULTILINE)) == 6
+    assert rendered.count("\n- [证据 ") == len(hostile_note.evidence)
+    assert "<details>" not in rendered and "</details>" not in rendered
     assert "\n## injected" not in rendered
     assert "\n#tag" not in rendered
+    assert "\x00" not in rendered
+
+
+def test_renderer_uses_program_owned_absence_messages() -> None:
+    note = study_note().model_copy(
+        update={"core_problem": None, "conclusion": None, "actions": []}
+    )
+
+    rendered = render_note(video(), note, [], [])
+
+    assert CORE_PROBLEM_ABSENT in rendered
+    assert CONCLUSION_ABSENT in rendered
+    assert ACTIONS_ABSENT in rendered
+
+
+def test_renderer_marks_only_the_exact_extractive_fallback() -> None:
+    assert EXTRACTIVE_NOTICE not in render_note(video(), study_note(), [], [])
+    fallback = study_note().model_copy(update={"mode": "extractive"})
+    assert f"> {EXTRACTIVE_NOTICE}" in render_note(video(), fallback, [], [])
+
+
+def test_reused_evidence_is_listed_once_in_first_use_order() -> None:
+    rendered = render_note(video(), study_note(), [], [])
+
+    assert rendered.count("- [证据 1][语音") == 1
+    assert rendered.count("- [证据 2]【不确定】[画面") == 1
 
 
 def test_rebuild_index_ignores_paths_outside_the_notes_root_and_escapes_aliases(tmp_path: Path) -> None:
@@ -246,7 +333,9 @@ def test_publish_refuses_notes_root_symlink_escape_when_supported(tmp_path: Path
         pytest.skip("symlink creation is unavailable")
 
     with pytest.raises(ValueError, match="vault"):
-        publish_note(config, video(), card(), transcript(), ocr(), date(2026, 7, 28))
+        publish_note(
+            config, video(), study_note(), transcript(), ocr(), date(2026, 7, 28)
+        )
 
     assert not list(outside.iterdir())
 
@@ -256,7 +345,7 @@ def test_published_note_snapshot_restores_exact_bytes_after_replacement(
 ) -> None:
     config = config_for(tmp_path / "vault")
     published = publish_note(
-        config, video(), card(), transcript(), ocr(), date(2026, 7, 28)
+        config, video(), study_note(), transcript(), ocr(), date(2026, 7, 28)
     )
     old_bytes = published.path.read_bytes()
     record = replace(
@@ -278,7 +367,7 @@ def test_published_note_snapshot_restores_exact_bytes_after_replacement(
 def test_published_note_snapshot_rejects_stale_database_hash(tmp_path: Path) -> None:
     config = config_for(tmp_path / "vault")
     published = publish_note(
-        config, video(), card(), transcript(), ocr(), date(2026, 7, 28)
+        config, video(), study_note(), transcript(), ocr(), date(2026, 7, 28)
     )
     record = replace(
         video(),

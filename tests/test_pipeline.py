@@ -575,10 +575,26 @@ def test_real_services_fail_before_run_when_rapidocr_models_are_missing(
 def test_existing_published_note_reconciles_without_media_after_crash(tmp_path):
     from datetime import date
     from douyin_obsidian.publisher import publish_note
-    from douyin_obsidian.summarizer import GroundedPoint, KnowledgeCard, SOURCE_WARNING
     from douyin_obsidian.models import TranscriptSegment
+    from douyin_obsidian.study_note import EvidenceEntry, GroundedSummaryItem, StudyNote
     settings = config(tmp_path); state = State(); events = []
-    card = KnowledgeCard(overview="overview", key_points=[GroundedPoint(text="视频作者认为材料重要", evidence="材料重要")], facts=[], actions=["行动"], concepts=[], source_warning=SOURCE_WARNING)
+    point = GroundedSummaryItem(text="视频作者认为：材料重要", evidence_ids=[0])
+    card = StudyNote(
+        mode="summary",
+        core_problem=GroundedSummaryItem(text="视频讨论材料作用。", evidence_ids=[0]),
+        reasoning_steps=[],
+        key_points=[point],
+        conclusion=None,
+        actions=[],
+        evidence=[EvidenceEntry(
+            evidence_id=0,
+            source="transcript",
+            text="材料重要",
+            start=0.0,
+            end=1.0,
+            uncertain=False,
+        )],
+    )
     original = record("123")
     publish_note(settings, original, card, [TranscriptSegment(0, 1, "材料重要", False)], [], date(2026, 7, 28))
     changed = VideoRecord("123", "renamed", original.url, original.first_seen, 0, original.status, 0, None, None, None)

@@ -12,10 +12,16 @@ from pathlib import Path, PurePosixPath
 
 from douyin_obsidian.config import AppConfig
 from douyin_obsidian.models import OcrLine, PublishedNote, TranscriptSegment, VideoRecord, VideoStatus
-from douyin_obsidian.summarizer import KnowledgeCard
+from douyin_obsidian.study_note import (
+    ACTIONS_ABSENT,
+    CONCLUSION_ABSENT,
+    CORE_PROBLEM_ABSENT,
+    EXTRACTIVE_NOTICE,
+    EvidenceEntry,
+    GroundedSummaryItem,
+    StudyNote,
+)
 
-
-FACTS_WARNING = "\u4ee5\u4e0b\u5185\u5bb9\u6765\u81ea\u539f\u89c6\u9891\uff0c\u672a\u7ecf\u5916\u90e8\u6838\u5b9e\u3002"
 _INVALID_FILENAME = re.compile(r'[<>:"/\\|?*]+')
 _SEPARATORS = re.compile(r'[-\s]+')
 _MONTH = re.compile(r"^\d{4}-\d{2}$")
@@ -105,52 +111,63 @@ def find_published_note(config: AppConfig, video: VideoRecord) -> PublishedNote 
 
 def render_note(
     video: VideoRecord,
-    card: KnowledgeCard,
+    card: StudyNote,
     transcript: list[TranscriptSegment],
     ocr: list[OcrLine],
 ) -> str:
-    """Render the complete, evidence-preserving Markdown card without metadata."""
+    """Render a study note and its supporting excerpts without metadata."""
     video_id = _validated_video_id(video.video_id)
-    card = KnowledgeCard.model_validate(card.model_dump())
+    note = StudyNote.model_validate(card.model_dump())
+    labels = _evidence_labels(note)
     lines = [
         f"# {_markdown_text(video.title)}",
         "",
         f"[\u539f\u89c6\u9891](https://www.douyin.com/video/{video_id})",
         "",
-        "## \u5185\u5bb9\u6982\u8ff0",
+        *([f"> {EXTRACTIVE_NOTICE}", ""] if note.mode == "extractive" else []),
+        "## 核心问题",
         "",
-        _markdown_text(card.overview),
+        (
+            _summary_item(note.core_problem, note, labels)
+            if note.core_problem is not None
+            else CORE_PROBLEM_ABSENT
+        ),
         "",
-        "## \u5173\u952e\u89c2\u70b9",
+        "## 论证思路",
         "",
-        *_bullets(point.text for point in card.key_points),
+        *[
+            f"{index}. {_summary_item(item, note, labels)}"
+            for index, item in enumerate(note.reasoning_steps, start=1)
+        ],
         "",
-        "## \u4e8b\u5b9e\u3001\u6570\u636e\u4e0e\u6848\u4f8b",
+        "## 关键观点",
         "",
-        FACTS_WARNING,
+        *[
+            f"- {_summary_item(item, note, labels)}"
+            for item in note.key_points
+        ],
         "",
-        *_bullets(point.text for point in card.facts),
+        "## 结论",
         "",
-        "## \u53ef\u884c\u52a8\u5efa\u8bae",
+        (
+            _summary_item(note.conclusion, note, labels)
+            if note.conclusion is not None
+            else CONCLUSION_ABSENT
+        ),
         "",
-        *_bullets(card.actions),
+        "## 可执行建议",
         "",
-        "## \u76f8\u5173\u77e5\u8bc6\u70b9",
+        *(
+            [f"- {_summary_item(item, note, labels)}" for item in note.actions]
+            or [ACTIONS_ABSENT]
+        ),
         "",
-        *_bullets(card.concepts),
+        "## 观点依据",
         "",
-        "<details>",
-        "<summary>\u539f\u59cb\u8f6c\u5199\u4e0e OCR \u6587\u5b57</summary>",
-        "",
-        "### \u8bed\u97f3\u8f6c\u5199",
-        "",
-        *_transcript_lines(transcript),
-        "",
-        "### OCR \u6587\u5b57",
-        "",
-        *_ocr_lines(ocr),
-        "",
-        "</details>",
+        *[
+            _evidence_line(entry, labels[entry.evidence_id])
+            for entry in note.evidence
+        ],
         "",
     ]
     return "\n".join(lines)
@@ -159,7 +176,7 @@ def render_note(
 def publish_note(
     config: AppConfig,
     video: VideoRecord,
-    card: KnowledgeCard,
+    card: StudyNote,
     transcript: list[TranscriptSegment],
     ocr: list[OcrLine],
     generated_on: date,
@@ -181,6 +198,39 @@ def publish_note(
     _atomic_write(config.vault_root, path, content)
     relative_path = path.relative_to(config.vault_root).as_posix()
     return PublishedNote(path, relative_path, hashlib.sha256(content.encode("utf-8")).hexdigest())
+
+
+def _evidence_labels(note: StudyNote) -> dict[int, int]:
+    return {
+        entry.evidence_id: index
+        for index, entry in enumerate(note.evidence, start=1)
+    }
+
+
+def _summary_item(
+    item: GroundedSummaryItem,
+    note: StudyNote,
+    labels: dict[int, int],
+) -> str:
+    by_id = {entry.evidence_id: entry for entry in note.evidence}
+    uncertain = any(by_id[value].uncertain for value in item.evidence_ids)
+    marker = "【依据含不确定识别】" if uncertain else ""
+    citations = "".join(f" [证据 {labels[value]}]" for value in item.evidence_ids)
+    return f"{marker}{_markdown_text(item.text)}{citations}"
+
+
+def _evidence_line(entry: EvidenceEntry, label: int) -> str:
+    uncertain = "【不确定】" if entry.uncertain else ""
+    if entry.source == "transcript":
+        location = (
+            f"[语音 {_timestamp(entry.start or 0)}-{_timestamp(entry.end or 0)}]"
+        )
+    else:
+        location = (
+            f"[画面 {_timestamp(entry.timestamp or 0)}]"
+            f"[置信度 {entry.confidence or 0:.2f}]"
+        )
+    return f"- [证据 {label}]{uncertain}{location} {_markdown_text(entry.text)}"
 
 
 def snapshot_published_note(
@@ -355,7 +405,7 @@ def _normalized_text(value: str) -> str:
 
 def _markdown_text(value: str) -> str:
     normalized = html.escape(_normalized_text(value), quote=False)
-    return re.sub(r"([\\`*_{}\[\]()<>#+\-.!|])", r"\\\1", normalized)
+    return re.sub(r"([\\`*_{}\[\]()<>#+\-.!|:])", r"\\\1", normalized)
 
 
 def _obsidian_link_value(value: str) -> str:
@@ -366,29 +416,6 @@ def _obsidian_link_value(value: str) -> str:
         .replace("|", "&#124;")
         .replace("#", "&#35;")
     )
-
-
-def _bullets(items: object) -> list[str]:
-    values = list(items)  # type: ignore[arg-type]
-    return [f"- {_markdown_text(str(value))}" for value in values] or ["- \u65e0"]
-
-
-def _transcript_lines(transcript: list[TranscriptSegment]) -> list[str]:
-    return [
-        f"- {_uncertain(segment.uncertain)}[{_timestamp(segment.start)}-{_timestamp(segment.end)}] {_markdown_text(segment.text)}"
-        for segment in transcript
-    ] or ["- \u65e0"]
-
-
-def _ocr_lines(ocr: list[OcrLine]) -> list[str]:
-    return [
-        f"- {_uncertain(line.uncertain)}[{_timestamp(line.timestamp)}][\u7f6e\u4fe1\u5ea6 {line.confidence:.2f}] {_markdown_text(line.text)}"
-        for line in ocr
-    ] or ["- \u65e0"]
-
-
-def _uncertain(uncertain: bool) -> str:
-    return "\u3010\u4e0d\u786e\u5b9a\u3011" if uncertain else ""
 
 
 def _timestamp(seconds: float) -> str:
