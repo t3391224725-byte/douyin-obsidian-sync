@@ -61,12 +61,16 @@ Then run the three-item quality gate:
 uv run --locked python -m douyin_obsidian run --limit 3
 ```
 
-Review each completed note before enabling the scheduler: its title and source
-link must match the video; its summary and key points must be supported by the
-included transcript or OCR; uncertain evidence and unverified claims must stay
-marked.  If fewer than three normal videos complete because items are skipped,
-repeat the same three-item command until three notes are complete or no eligible
-pending item remains.
+Review every completed study note before enabling the scheduler. Check the six
+sections `核心问题`, `论证思路`, `关键观点`, `结论`, `可执行建议`, and `观点依据`.
+For each natural-language statement, perform a 语义核对 against every numbered
+支持性原文片段. Reject added numbers, conditions, tools, causal claims,
+recommendations, conclusions, or outside facts. Confirm that unsupported optional
+sections use the approved absence message and that uncertain recognition remains
+marked. Unreferenced transcript and OCR content is intentionally omitted. If fewer
+than three normal videos complete because items are skipped, repeat the same
+three-item command until three notes are complete or no eligible pending item
+remains.
 
 ## Normal manual run
 
